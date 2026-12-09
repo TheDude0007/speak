@@ -1,5 +1,7 @@
 # Speak 2
 
+**[Download for Mac](https://github.com/TheDude0007/speak/releases/latest/download/Speak-mac.zip)** · free · open source · on-device
+
 Push-to-talk dictation for macOS 26. Hold a key, talk, let go: text appears at your cursor in any app.
 Fully on-device. 1.6 MB. No account, no network, no telemetry.
 

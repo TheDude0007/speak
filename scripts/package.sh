@@ -22,27 +22,32 @@ codesign --force --options runtime --timestamp=none --sign "${IDENTITY:--}" \
 codesign --verify --strict "$STAGE/Speak.app"
 
 cat > "$STAGE/How to install.txt" <<TXT
-Speak ${VERSION} — hold a key, talk, let go. Text appears wherever you're typing.
-On-device: your voice never leaves your Mac. Requires macOS 26 (Tahoe).
+Speak ${VERSION}: hold a key, talk, let go. Text appears wherever you're typing.
+Free and open source. Your voice never leaves your Mac. Requires macOS 26 (Tahoe).
 
 INSTALL
 1. Drag Speak.app into your Applications folder.
-2. Double-click Speak. macOS will say it "cannot be verified" — click Done.
-3. Open System Settings > Privacy & Security, scroll down, click "Open Anyway" next to Speak, then "Open Anyway" again.
-4. Allow Microphone and Speech Recognition when asked.
-5. When asked for Accessibility, click Open System Settings and switch Speak on.
-6. A waveform icon appears in the menu bar. Click it and choose
-   "Stop 🌐 key opening emoji/dictation" (or pick another key under "Dictation key").
+2. Double-click Speak. macOS says it "cannot be verified": click Done.
+   (Speak is a free app from an independent developer, not from the App Store.)
+3. Open System Settings > Privacy & Security, scroll down, click "Open Anyway"
+   next to Speak and confirm. You only do this once.
+4. Speak opens a setup window: click Allow for Microphone and Accessibility.
+5. Click the practice box, hold fn and talk. Let go and your words appear.
 
-USE
-- Hold fn and talk; let go to type it.
-- Double-tap fn for hands-free; tap fn again to finish. Esc cancels.
-- Say "new line", "new paragraph", or "scratch that".
+TIPS
+- If fn opens the emoji picker, click "Fix fn key" in the setup window, or pick
+  another key from the waveform icon in the menu bar.
+- Turn on Apple Intelligence (System Settings) for smart punctuation and voice editing.
+- Select text and hold fn to edit it by voice. End with "send it" to press Return.
+- Menu bar icon > Check for updates.
+
+https://github.com/TheDude0007/speak
 TXT
 
 OUT=build/Speak-${VERSION}.zip
 rm -f "$OUT"
 ditto -c -k --sequesterRsrc --keepParent "$STAGE" "$OUT"
 rm -rf build/share   # zip only; no loose copy of the app left behind
+cp "$OUT" build/Speak-mac.zip   # stable name for the "latest" download link
 echo "Signed with: ${IDENTITY:-ad-hoc}"
 ls -lh "$OUT"

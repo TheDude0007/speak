@@ -16,7 +16,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var session: DictationSession?
     private var tapTimer: DispatchWorkItem?
     private var statusItem: NSStatusItem!
-    private var engineStatus = "Starting…"
+    private var engineStatus = "Starting…" { didSet { welcome.model.engineStatus = "Speech engine: " + engineStatus } }
+    private let welcome = WelcomeWindow()
     private var lastLatencyMs: Int?
 
     // MARK: lifecycle
@@ -44,10 +45,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reloadEngine()
 
         wireHotkey()
-        if !Inserter.isTrusted {
-            Inserter.promptForTrust()
-            pollForTrust()
+        welcome.model.hotkeyTitle = store.hotkey.title
+        welcome.model.fixGlobe = { [weak self] in self?.fixGlobeKey() }
+        let firstRun = !UserDefaults.standard.bool(forKey: "onboarded")
+        if firstRun || !welcome.model.allRequiredGranted {
+            UserDefaults.standard.set(true, forKey: "onboarded")
+            welcome.show()   // explains each permission instead of a pile of system prompts
         }
+        if !Inserter.isTrusted { pollForTrust() }
         hud.model.showText = store.liveText
         // ⌃⌘V: paste the last dictation again (same default as Aqua).
         if let hk = GlobalHotKey(keyCode: 9, modifiers: UInt32(cmdKey | controlKey), handler: { [weak self] in self?.pasteLastNow() }) {
@@ -405,6 +410,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(histItem)
         menu.addItem(item("Paste last transcript   ⌃⌘V", #selector(pasteLast), key: ""))
         menu.addItem(.separator())
+        menu.addItem(item("Setup & permissions…", #selector(showWelcome)))
+        menu.addItem(item("Check for updates…", #selector(checkUpdates)))
         menu.addItem(item("Open at login", #selector(toggleLogin), state: SMAppService.mainApp.status == .enabled))
         menu.addItem(item("Quit Speak", #selector(quit), key: "q"))
     }
@@ -412,6 +419,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickHotkey(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let k = HotkeyKey(rawValue: raw) else { return }
         store.hotkey = k
+        welcome.model.hotkeyTitle = k.title
         cancelDictation(); machine.reset()
         wireHotkey()
     }
@@ -424,6 +432,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if key == "instantStart" { armInstantStart() }
         if (key == "smartGrammar" || key == "aiPolish"), session == nil, wantsAIPunctuation != engine.aiPunctuation { reloadEngine() }
         if key == "aiPolish", v, Keychain.apiKey == nil { setAPIKey() }
+    }
+
+    @objc private func showWelcome() { welcome.show() }
+
+    @objc private func checkUpdates() {
+        Task { @MainActor in
+            let r = await Updates.check()
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+            if let r, r.newer {
+                alert.messageText = "Speak \(r.latest) is available"
+                alert.informativeText = "You have \(current). Download the new version, quit Speak, and replace the app in Applications. Your settings and dictionary are kept."
+                alert.addButton(withTitle: "Download")
+                alert.addButton(withTitle: "Later")
+                if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(Updates.downloadPage) }
+            } else {
+                alert.messageText = r == nil ? "Couldn't check for updates" : "Speak is up to date"
+                alert.informativeText = r == nil ? "No connection to GitHub right now." : "You have the latest version (\(current))."
+                alert.runModal()
+            }
+        }
     }
 
     @objc private func fixGlobeKey() {
