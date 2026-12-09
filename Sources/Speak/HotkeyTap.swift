@@ -74,7 +74,6 @@ final class HotkeyTap {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
         case .flagsChanged:
             let code = event.getIntegerValueField(.keyboardEventKeycode)
-            Log.write("flagsChanged keycode=\(code) flags=0x\(String(event.flags.rawValue, radix: 16)) watching=\(key.rawValue)")
             guard key.keyCodes.contains(code) else {
                 // A different modifier changed while ours is held = chord, not dictation.
                 if isDown, code != 63 { onOtherKey?() }

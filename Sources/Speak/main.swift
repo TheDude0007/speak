@@ -3,7 +3,9 @@ import AppKit
 import Speech
 import ServiceManagement
 import SpeakCore
+import Carbon
 
+@MainActor
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let store = Store.shared
     private let engine = SpeechEngine()
@@ -36,6 +38,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        Polisher.customInstructions = { Store.shared.dictionary().instructions }
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
         SFSpeechRecognizer.requestAuthorization { _ in }
         reloadEngine()
@@ -46,7 +49,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pollForTrust()
         }
         hud.model.showText = store.liveText
+        // ⌃⌘V: paste the last dictation again (same default as Aqua).
+        if let hk = GlobalHotKey(keyCode: 9, modifiers: UInt32(cmdKey | controlKey), handler: { [weak self] in self?.pasteLastNow() }) {
+            hotkeys.append(hk)
+        }
     }
+    private var hotkeys: [GlobalHotKey] = []
 
     private func pollForTrust() {
         // Event taps can't be created until Accessibility is granted; retry quietly.
@@ -87,18 +95,51 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: dictation
 
+    private var pipeline: Pipeline?
+    private var snapTask: Task<Inserter.Snapshot, Never>?
+    private var editTarget: String?
+    private var keyDownAt: CFTimeInterval = 0
+    private var learnWork: [DispatchWorkItem] = []
+
     private func beginDictation() {
         guard session == nil else { return }
-        guard let s = engine.makeSession(vocabulary: store.dictionary().vocabulary) else {
+        keyDownAt = CACurrentMediaTime()
+        learnFromLastInsertion()   // you may have fixed the last dictation by hand
+        let dict = store.dictionary()
+        let wantContext = store.contextAware
+        let snap = Task.detached(priority: .userInitiated) { Inserter.snapshot(wantContext: wantContext) }
+        snapTask = snap
+        editTarget = nil
+        let ctx: (@Sendable () async -> [String])? = wantContext ? { @Sendable () async -> [String] in let v = await snap.value; return ContextHarvester.terms(from: v.context) } : nil
+        guard let s = engine.makeSession(vocabulary: dict.biasing, context: ctx) else {
             Log.write("begin: engine not ready (\(engineStatus))")
             machine.reset()
             hud.flash(engineStatus)
             return
         }
-        s.onPartial = { [weak self] text in self?.hud.pushText(text) }
+        let front = NSWorkspace.shared.frontmostApplication
+        var cfg = Pipeline.Config()
+        cfg.cleaner = store.cleanerOptions()
+        cfg.snippets = dict.snippets
+        cfg.style = store.appStyles ? WritingStyle.resolve(bundleID: front?.bundleIdentifier, overrides: dict.styles) : .standard
+        cfg.voiceCommands = store.voiceCommands
+        cfg.backtrack = store.backtrack
+        cfg.claude = store.aiPolish && Keychain.apiKey != nil
+        cfg.grammar = store.smartGrammar && SmartGrammar.shared.isAvailable
+        cfg.engineNeedsPeriod = engine.aiPunctuation
+        cfg.appName = front?.localizedName
+        let p = Pipeline(cfg)
+        pipeline = p
+        let speculate = store.speculative
+        s.onPartial = { [weak self] text in
+            self?.hud.pushText(text)
+            if speculate { DispatchQueue.main.async { self?.pipeline?.live(text) } }
+        }
         audio.onLevel = { [weak self] v in self?.hud.pushLevel(v) }
+        audio.whisperBoost = store.whisperMode
         do {
             try audio.start(target: s.format)
+            audio.resetPeak()
             audio.attach { [weak s] buf in s?.feed(buf) }
         } catch {
             Log.write("begin: mic error \(error)")
@@ -108,46 +149,119 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         session = s
-        Log.write("begin: recording (engine=\(engine.engineName), aiPunctuation=\(engine.aiPunctuation))")
+        Log.write("begin: recording (engine=\(engine.engineName), style=\(cfg.style.rawValue), mic start \(Int((CACurrentMediaTime() - keyDownAt) * 1000)) ms)")
         setIcon(recording: true)
         hud.show(.listening)
         if store.sounds { play("Tink") }
+        // Edit Mode: text was selected when you started talking.
+        if store.editMode {
+            Task { @MainActor [weak self] in
+                let v = await snap.value
+                guard let self, self.session === s, let sel = v.selection, !v.wholeSingleLineField else { return }
+                self.editTarget = sel
+                p.cancel()
+                self.pipeline?.disableSpeculation()
+                if self.hud.model.mode == .listening { self.hud.model.mode = .editing }
+                Log.write("begin: edit mode (\(sel.count) chars selected)")
+            }
+        }
     }
 
     private func commitDictation() {
-        guard let s = session else { return }
-        session = nil
+        guard let s = session, let p = pipeline else { return }
+        session = nil; pipeline = nil
+        let spoke = CACurrentMediaTime() - keyDownAt
         releaseMic()
         setIcon(recording: false)
+        let peak = audio.peakRMS
         hud.show(.finishing, text: hud.model.text)
         let t0 = CACurrentMediaTime()
-        let app = NSWorkspace.shared.frontmostApplication?.localizedName
+        let snapTask = self.snapTask
+        let editTarget = self.editTarget
         Task { @MainActor in
             let raw = await s.finish()
-            Log.write("raw: \(raw.debugDescription)")
-            let cleaned = TextCleaner(options: store.cleanerOptions()).clean(raw)
-            guard !cleaned.isEmpty else { Log.write("nothing to insert (empty after cleanup)"); hud.hide(); return }
-            var polished = cleaned
-            var polishedByClaude = false
-            if store.aiPolish {
-                hud.show(.finishing, text: "Polishing…")
-                do { polished = try await Polisher.polish(cleaned, appName: app); polishedByClaude = true }
-                catch { hud.pushText("AI polish skipped — using on-device grammar") }
+            let tRaw = CACurrentMediaTime()
+            Log.write("raw: \(raw.debugDescription) (bias \(s.biasTerms.count) terms)")
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                p.cancel()
+                if peak < 0.002, spoke > 0.6 {
+                    hud.flash("Didn't hear anything — the microphone is silent. Check the input device or mute switch.", seconds: 4)
+                } else { hud.hide() }
+                return
             }
-            if !polishedByClaude, store.smartGrammar, let fixed = await SmartGrammar.shared.correct(cleaned) {
-                polished = fixed
-            } else if !polishedByClaude, engine.aiPunctuation, let last = polished.last, !".!?…:;\"”)".contains(last) {
-                polished += "."   // dictation engine leaves the final sentence open
+            if let sel = editTarget {
+                await runEdit(selection: sel, instruction: TextCleaner(options: store.cleanerOptions()).clean(raw), t0: t0)
+                return
             }
-            var out = polished
-            if store.smartSpacing { out = SmartJoin.adapt(polished, after: Inserter.textBeforeCaret()) }
-            Log.write("grammar: \(polished == cleaned ? "unchanged" : "fixed") -> \(polished.debugDescription)")
-            let method = Inserter.insert(out)
-            Log.write("inserted via \(method.rawValue) into \(app ?? "?"): \(out.debugDescription)")
+            if p.config.style == .code, let snap = await snapTask?.value {
+                p.config.identifiers = ContextHarvester.terms(from: snap.context, limit: 300)
+            }
+            let out = await p.finish(raw: raw)
+            if out.text.isEmpty {
+                if out.pressReturn { Inserter.pressReturn(); Log.write("voice command: Return") }
+                hud.hide(); return
+            }
+            var text = out.text
+            if store.smartSpacing, !out.verbatim { text = SmartJoin.adapt(text, after: Inserter.textBeforeCaret()) }
+            let method = Inserter.insert(text)
+            if out.pressReturn {
+                DispatchQueue.main.asyncAfter(deadline: .now() + (method == .paste ? 0.12 : 0.03)) { Inserter.pressReturn() }
+            }
             let ms = Int((CACurrentMediaTime() - t0) * 1000)
             lastLatencyMs = ms
-            store.add(.init(date: Date(), text: polished, raw: raw, latencyMs: ms, app: app))
+            Log.write("inserted via \(method.rawValue) [\(out.source), finalize \(Int((tRaw - t0) * 1000)) ms, grammar \(out.grammarMs) ms, reused \(out.speculatedWords) words from \(p.speculationRuns) live passes, total \(ms) ms\(out.pressReturn ? ", +Return" : "")]: \(text.debugDescription)")
+            store.add(.init(date: Date(), text: out.text, raw: raw, latencyMs: ms, app: p.config.appName))
+            store.recordStats(words: Splice.wordCount(out.text), seconds: spoke)
             hud.hide(after: 0.05)
+            if store.autoLearn { scheduleLearning() }
+        }
+    }
+
+    private func runEdit(selection: String, instruction: String, t0: CFTimeInterval) async {
+        hud.show(.finishing, text: "Editing: \(instruction)")
+        var result: String?
+        if store.aiPolish, Keychain.apiKey != nil { result = try? await Polisher.edit(selection: selection, instruction: instruction) }
+        if result == nil {
+            let prefs = store.dictionary().instructions
+            result = await SmartGrammar.shared.edit(selection: selection, instruction: instruction, customInstructions: prefs)
+        }
+        guard let result else {
+            hud.flash(SmartGrammar.shared.isAvailable ? "Edit failed — selection left unchanged" : "Edit Mode needs Apple Intelligence or a Claude key", seconds: 3)
+            return
+        }
+        let method = Inserter.insert(result)
+        let ms = Int((CACurrentMediaTime() - t0) * 1000)
+        lastLatencyMs = ms
+        Log.write("edit via \(method.rawValue) in \(ms) ms: \(instruction.debugDescription) -> \(result.debugDescription)")
+        store.add(.init(date: Date(), text: result, raw: "[edit] " + instruction, latencyMs: ms, app: NSWorkspace.shared.frontmostApplication?.localizedName))
+        hud.hide(after: 0.05)
+    }
+
+    // MARK: learning from your corrections
+
+    private func scheduleLearning() {
+        learnWork.forEach { $0.cancel() }
+        learnWork = [8.0, 30.0].map { delay in
+            let w = DispatchWorkItem { [weak self] in self?.learnFromLastInsertion() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+            return w
+        }
+    }
+
+    private func learnFromLastInsertion() {
+        guard store.autoLearn, Inserter.lastInsertion != nil else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let pair = Inserter.currentTextAtLastInsertion() else { return }
+            let fixes = EditLearner.corrections(inserted: pair.inserted, current: pair.now)
+            guard !fixes.isEmpty else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let new = self.store.learn(fixes.map(\.to))
+                Inserter.lastInsertion = nil
+                guard !new.isEmpty else { return }
+                Log.write("learned from your edit: \(fixes.map { "\($0.from) -> \($0.to)" })")
+                if self.session == nil { self.hud.flash("Learned “\(new.joined(separator: "”, “"))”", seconds: 1.6) }
+            }
         }
     }
 
@@ -155,6 +269,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tapTimer?.cancel()
         guard let s = session else { return }
         session = nil
+        pipeline?.cancel(); pipeline = nil
         releaseMic()
         s.cancel()
         setIcon(recording: false)
@@ -182,7 +297,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func armInstantStart() {
         audio.keepPreroll = store.instantStart
         guard store.instantStart, session == nil, let fmt = engine.analyzerFormat else {
-            if !store.instantStart, session == nil { audio.stop() }
+            if !store.instantStart, session == nil {
+                audio.stop()
+                if let fmt = engine.analyzerFormat { try? audio.preload(target: fmt) }   // fast cold start
+            }
             return
         }
         do { try audio.start(target: fmt) } catch { hud.flash("Mic error: \(error.localizedDescription)") }
@@ -221,6 +339,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let l = item("Last: \(ms) ms from key-up to text", nil); l.isEnabled = false
             menu.addItem(l)
         }
+        if let st = store.statsLine {
+            let l = item(st, nil); l.isEnabled = false
+            menu.addItem(l)
+        }
         menu.addItem(.separator())
 
         let keyMenu = NSMenu()
@@ -231,6 +353,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(keyItem)
         let hint = item("Hold to talk · double-tap for hands-free · Esc cancels", nil); hint.isEnabled = false
         menu.addItem(hint)
+        let hint2 = item("Select text + hold to edit it by voice · say “send it” to send", nil); hint2.isEnabled = false
+        menu.addItem(hint2)
         if store.hotkey == .fn {
             menu.addItem(item("Stop 🌐 key opening emoji/dictation", #selector(fixGlobeKey)))
         }
@@ -244,7 +368,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Show live transcript", #selector(toggle(_:)), state: store.liveText, obj: "liveText"))
         menu.addItem(item("Sounds", #selector(toggle(_:)), state: store.sounds, obj: "sounds"))
         menu.addItem(item("Keep history", #selector(toggle(_:)), state: store.keepHistory, obj: "keepHistory"))
-        menu.addItem(item("Edit dictionary & replacements…", #selector(openDictionary)))
+        menu.addItem(item("Edit dictionary, snippets & styles…", #selector(openDictionary)))
+        menu.addItem(.separator())
+        let ai = SmartGrammar.shared.isAvailable
+        let em = item("Edit Mode: select text, speak the change", #selector(toggle(_:)), state: store.editMode, obj: "editMode")
+        if !ai && Keychain.apiKey == nil { em.title += " — needs Apple Intelligence" }
+        menu.addItem(em)
+        menu.addItem(item("Voice commands (“send it”, “press enter”)", #selector(toggle(_:)), state: store.voiceCommands, obj: "voiceCommands"))
+        menu.addItem(item("Self-corrections (“at 2, actually 3”)", #selector(toggle(_:)), state: store.backtrack, obj: "backtrack"))
+        menu.addItem(item("On-screen context (names & code on screen)", #selector(toggle(_:)), state: store.contextAware, obj: "contextAware"))
+        menu.addItem(item("Learn from my corrections", #selector(toggle(_:)), state: store.autoLearn, obj: "autoLearn"))
+        menu.addItem(item("App styles (casual in chat, code-aware in editors)", #selector(toggle(_:)), state: store.appStyles, obj: "appStyles"))
+        menu.addItem(item("Whisper mode (boost quiet speech)", #selector(toggle(_:)), state: store.whisperMode, obj: "whisperMode"))
+        menu.addItem(item("Live grammar while you talk (faster finish)", #selector(toggle(_:)), state: store.speculative, obj: "speculative"))
         menu.addItem(.separator())
         menu.addItem(item("Instant start (mic stays ready)", #selector(toggle(_:)), state: store.instantStart, obj: "instantStart"))
         menu.addItem(item("AI polish with Claude (sends text, not audio)", #selector(toggle(_:)), state: store.aiPolish, obj: "aiPolish"))
@@ -264,7 +400,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let histItem = item("Recent (click to copy)", nil); histItem.submenu = hist
         menu.addItem(histItem)
-        menu.addItem(item("Paste last transcript", #selector(pasteLast), key: ""))
+        menu.addItem(item("Paste last transcript   ⌃⌘V", #selector(pasteLast), key: ""))
         menu.addItem(.separator())
         menu.addItem(item("Open at login", #selector(toggleLogin), state: SMAppService.mainApp.status == .enabled))
         menu.addItem(item("Quit Speak", #selector(quit), key: "q"))
@@ -279,7 +415,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggle(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        let v = !store.bool(key, default: !["aiPolish", "instantStart"].contains(key))
+        let v = !store.bool(key, default: !["aiPolish", "instantStart", "whisperMode"].contains(key))
         UserDefaults.standard.set(v, forKey: key)
         if key == "liveText" { hud.model.showText = v }
         if key == "instantStart" { armInstantStart() }
@@ -313,9 +449,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func pasteLast() {
-        guard let t = store.history.first?.text else { return }
         // Let the menu close and focus return to the target app first.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { Inserter.insert(t) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.pasteLastNow() }
+    }
+
+    private func pasteLastNow() {
+        guard let t = store.history.first(where: { !$0.raw.hasPrefix("[edit]") })?.text else { hud.flash("Nothing dictated yet"); return }
+        Inserter.insert(t)
     }
 
     @objc private func clearHistory() { store.clearHistory() }
@@ -349,16 +489,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 }
 
-/// Headless self-test: `Speak --transcribe file.wav` runs the exact dictation
-/// pipeline (session -> cleaner) on a file, fed in 20 ms chunks like the mic.
-func runHeadless(_ path: String, realtime: Bool) async {
+/// Headless self-test / benchmark: `Speak --transcribe file.wav [--realtime] [--no-live]`
+/// runs the exact dictation pipeline on a file, fed in 20 ms chunks like the mic,
+/// and reports where the time goes after the audio ends.
+@MainActor
+func runHeadless(_ path: String, realtime: Bool, live: Bool) async {
     let engine = SpeechEngine()
     let t0 = CACurrentMediaTime()
-    await engine.prepare(aiPunctuation: SmartGrammar.shared.isAvailable)
+    let ai = SmartGrammar.shared.isAvailable && ProcessInfo.processInfo.environment["SPEAK_NO_AI"] == nil
+    await engine.prepare(aiPunctuation: ai)
+    if ai { SmartGrammar.shared.prewarm() }
     let tPrep = CACurrentMediaTime()
-    guard engine.isReady, let session = engine.makeSession(vocabulary: Store.shared.dictionary().vocabulary) else {
+    let dict = Store.shared.dictionary()
+    let contextText = ProcessInfo.processInfo.environment["SPEAK_CONTEXT"] ?? ""
+    guard engine.isReady, let session = engine.makeSession(vocabulary: dict.biasing, context: { ContextHarvester.terms(from: contextText) }) else {
         print("engine not ready: \(engine.state)"); exit(1)
     }
+    var cfg = Pipeline.Config()
+    cfg.cleaner = Store.shared.cleanerOptions()
+    cfg.snippets = dict.snippets
+    cfg.grammar = ai
+    cfg.engineNeedsPeriod = engine.aiPunctuation
+    if let st = ProcessInfo.processInfo.environment["SPEAK_STYLE"], let w = WritingStyle(rawValue: st) { cfg.style = w }
+    cfg.identifiers = ContextHarvester.terms(from: contextText, limit: 300)
+    let pipeline = Pipeline(cfg)
+    session.onPartial = { text in if live { DispatchQueue.main.async { pipeline.live(text) } } }
     do {
         let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
         let target = session.format
@@ -378,19 +533,16 @@ func runHeadless(_ path: String, realtime: Bool) async {
         }
         let tEnd = CACurrentMediaTime()
         let raw = await session.finish()
+        let tRaw = CACurrentMediaTime()
+        let result = await pipeline.finish(raw: raw)
         let tDone = CACurrentMediaTime()
-        let cleaned = TextCleaner(options: Store.shared.cleanerOptions()).clean(raw)
-        print("engine: \(engine.engineName) locale=\(engine.locale.identifier) format=\(target)")
-        print("prepare: \(Int((tPrep - t0) * 1000)) ms   finalize after end-of-audio: \(Int((tDone - tEnd) * 1000)) ms")
-        print("RAW:     \(raw)")
-        print("CLEANED: \(cleaned)")
-        SmartGrammar.shared.prewarm()
-        let tG = CACurrentMediaTime()
-        if let fixed = await SmartGrammar.shared.correct(cleaned) {
-            print("GRAMMAR: \(fixed)   [\(Int((CACurrentMediaTime() - tG) * 1000)) ms]")
-        } else {
-            print("GRAMMAR: (no change / unavailable: \(SmartGrammar.shared.unavailableReason ?? "-"))")
-        }
+        print("engine: \(engine.engineName) locale=\(engine.locale.identifier) ai=\(ai) live-grammar=\(live)")
+        print("bias terms: \(session.biasTerms.prefix(12))")
+        print("RAW:    \(raw)")
+        print("OUTPUT: \(result.text)\(result.pressReturn ? "  [+Return]" : "")")
+        print(String(format: "prepare %d ms | after end of audio: finalize %d ms + pipeline %d ms = %d ms | live passes %d, reused %d of %d words",
+                     Int((tPrep - t0) * 1000), Int((tRaw - tEnd) * 1000), Int((tDone - tRaw) * 1000), Int((tDone - tEnd) * 1000),
+                     pipeline.speculationRuns, result.speculatedWords, Splice.wordCount(raw)))
         exit(0)
     } catch {
         print("error: \(error)"); exit(1)
@@ -410,8 +562,13 @@ func runMicTest(seconds: Double) async {
     let wavURL = Log.url.deletingLastPathComponent().appendingPathComponent("Speak-mictest.wav")
     var file = try? AVAudioFile(forWriting: wavURL, settings: s.format.settings, commonFormat: s.format.commonFormat, interleaved: s.format.isInterleaved)
     s.onPartial = { Log.write("mic-test partial: \($0.debugDescription)") }
+    var first: CFTimeInterval = 0
+    if CommandLine.arguments.contains("--preload") { try? audio.preload(target: s.format); usleep(300_000) }
+    let tOpen = CACurrentMediaTime()
     do { try audio.start(target: s.format) } catch { Log.write("mic-test: mic error \(error)"); exit(1) }
+    let tStarted = CACurrentMediaTime()
     audio.attach { buf in
+        if first == 0 { first = CACurrentMediaTime() }
         frames += buf.frameLength; buffers += 1
         try? file?.write(from: buf)
         s.feed(buf)
@@ -424,8 +581,35 @@ func runMicTest(seconds: Double) async {
     let raw = await s.finish()
     Log.write("mic-test: raw mic level max=\(levels.max() ?? -1) mean=\(levels.isEmpty ? -1 : levels.reduce(0,+)/Float(levels.count)) (0 = silence)")
     file = nil
+    Log.write("mic-test: mic open \(Int((tStarted - tOpen) * 1000)) ms, first audio \(Int((first - tOpen) * 1000)) ms after open call")
+    Log.flush()
     Log.write("mic-test: fed \(buffers) buffers, \(frames) frames (\(Double(frames) / s.format.sampleRate)s)")
     Log.write("mic-test RAW: \(raw.debugDescription)")
+    Log.flush()
+    exit(0)
+}
+
+/// `--mic-bench`: cold start vs resume-from-pause latency of the input engine.
+if CommandLine.arguments.contains("--mic-bench") {
+    let eng = AVAudioEngine()
+    let input = eng.inputNode
+    let fmt = input.outputFormat(forBus: 0)
+    var firstAt: CFTimeInterval = 0
+    input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { _, _ in if firstAt == 0 { firstAt = CACurrentMediaTime() } }
+    func trial(_ label: String, _ start: () throws -> Void) {
+        firstAt = 0
+        let t = CACurrentMediaTime()
+        try? start()
+        let tStart = CACurrentMediaTime()
+        while firstAt == 0 && CACurrentMediaTime() - t < 2 { usleep(1000) }
+        Log.write("mic-bench \(label): start() \(Int((tStart - t) * 1000)) ms, first audio \(Int((firstAt - t) * 1000)) ms")
+    }
+    eng.prepare()
+    trial("cold") { try eng.start() }
+    for i in 1...3 { eng.pause(); usleep(400_000); trial("resume#\(i)") { try eng.start() } }
+    eng.stop()
+    for i in 1...2 { usleep(400_000); trial("stop/start#\(i)") { try eng.start() }; eng.stop() }
+    Log.flush()
     exit(0)
 }
 
@@ -444,6 +628,51 @@ if CommandLine.arguments.contains("--diag") {
     exit(0)
 }
 
+/// `--ax-selftest`: with an empty TextEdit document in front, checks the AX paths used by
+/// Edit Mode (selection), on-screen context, insertion and learning from a correction.
+if CommandLine.arguments.contains("--ax-selftest") {
+    func step(_ s: String) { print(s); fflush(stdout) }
+    let t0 = CACurrentMediaTime()
+    let m = Inserter.insert("Ship the Gemini sound update to Priya on Friday.")
+    let tIns = CACurrentMediaTime()
+    for _ in 0..<10 { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    step("insert call: \(Int((tIns - t0) * 1000)) ms via \(m.rawValue)")
+    step("insert located for learning: \(Inserter.lastInsertion != nil)")
+    var snap = Inserter.snapshot(wantContext: true)
+    step("context terms: \(ContextHarvester.terms(from: snap.context))  (app \(snap.appName ?? "?"))")
+    // simulate the user fixing a word by hand
+    if let el = Inserter.focusedElement() {
+        var v: CFTypeRef?
+        AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &v)
+        let fixed = (v as? String ?? "").replacingOccurrences(of: "Gemini sound", with: "GEMNIsound")
+        AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, fixed as CFString)
+        usleep(200_000)
+        if let pair = Inserter.currentTextAtLastInsertion() {
+            step("learned: \(EditLearner.corrections(inserted: pair.inserted, current: pair.now))")
+        } else { step("learned: could not read back") }
+        // select a word -> Edit Mode target
+        var r = CFRange(location: 0, length: 4)
+        if let rv = AXValueCreate(.cfRange, &r) { AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, rv) }
+        usleep(100_000)
+        let t1 = CACurrentMediaTime()
+        snap = Inserter.snapshot(wantContext: false)
+        step("selection for Edit Mode: \(snap.selection.debugDescription) (snapshot \(String(format: "%.1f", (CACurrentMediaTime() - t1) * 1000)) ms)")
+    }
+    exit(0)
+}
+
+/// `--edit "selected text" "spoken instruction"`: Edit Mode on-device, timed.
+if let i = CommandLine.arguments.firstIndex(of: "--edit"), i + 2 < CommandLine.arguments.count {
+    let sel = CommandLine.arguments[i + 1], ins = CommandLine.arguments[i + 2]
+    Task {
+        let t = CACurrentMediaTime()
+        let out = await SmartGrammar.shared.edit(selection: sel, instruction: ins, customInstructions: nil)
+        print("[\(Int((CACurrentMediaTime() - t) * 1000)) ms] \(out ?? "(failed)")")
+        exit(0)
+    }
+    dispatchMain()
+}
+
 if CommandLine.arguments.contains("--cmdv-keycode") {
     print("Cmd+V key code for current layout: \(Inserter.commandVKeyCode())")
     exit(0)
@@ -452,7 +681,8 @@ if CommandLine.arguments.contains("--cmdv-keycode") {
 if let i = CommandLine.arguments.firstIndex(of: "--transcribe"), i + 1 < CommandLine.arguments.count {
     let path = CommandLine.arguments[i + 1]
     let rt = CommandLine.arguments.contains("--realtime")
-    Task { await runHeadless(path, realtime: rt) }
+    let live = !CommandLine.arguments.contains("--no-live")
+    Task { @MainActor in await runHeadless(path, realtime: rt, live: live) }
     dispatchMain()
 }
 
@@ -460,11 +690,14 @@ if let i = CommandLine.arguments.firstIndex(of: "--transcribe"), i + 1 < Command
 if let id = Bundle.main.bundleIdentifier,
    NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
     Log.write("another Speak is already running; exiting")
+    Log.flush()
     exit(0)
 }
 
-let app = NSApplication.shared
-let controller = AppController()
-app.delegate = controller
-app.setActivationPolicy(.accessory)
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let controller = AppController()
+    app.delegate = controller
+    app.setActivationPolicy(.accessory)
+    app.run()
+}

@@ -24,6 +24,7 @@ targets:
       - path: ../Sources/Speak/SmartGrammar.swift
       - path: ../Sources/Speak/Polisher.swift
       - path: ../Sources/Speak/AudioCapture.swift
+      - path: ../Sources/Speak/Log.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.gemnisound.speak

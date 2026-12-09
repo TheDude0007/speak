@@ -1,7 +1,10 @@
-# Speak
+# Speak 2
 
-Push-to-talk dictation for macOS 26. Hold a key, talk, let go — text appears at your cursor in any app.
-Fully on-device. 1.3 MB.
+Push-to-talk dictation for macOS 26. Hold a key, talk, let go: text appears at your cursor in any app.
+Fully on-device. 1.6 MB. No account, no network, no telemetry.
+
+Speak 2 takes the best ideas from **Aqua Voice** (0.22.38) and **Wispr Flow** and does them on-device, natively,
+with every speed claim measured (numbers below; method in `docs/v2-research.md`).
 
 ## Use
 
@@ -9,57 +12,100 @@ Fully on-device. 1.3 MB.
 |---|---|
 | **Hold** the dictation key (default `fn`/🌐) | Records while held, types on release |
 | **Double-tap** | Hands-free; tap once more to finish |
+| **Select text, then hold** | **Edit Mode**: say the change ("make this more professional", "turn this into a list", "translate to Spanish") and the selection is rewritten in place |
 | **Esc** | Cancel, nothing typed |
-| Brush the key once / use it in a shortcut (fn+←) | Ignored, nothing typed |
+| **⌃⌘V** | Paste the last dictation again |
+| Brush the key once / use it in a shortcut (fn+←) | Ignored |
 
-Spoken commands: **"new line"**, **"new paragraph"**, **"scratch that"** (deletes the previous sentence).
-Fillers (um, uh, er, hmm) are removed. Custom words + replacements live in
-`~/Library/Application Support/Speak/dictionary.json` (menu → *Edit dictionary*):
+### What it understands
+
+- **"send it" / "press enter"** at the end types the text and presses Return (chat apps, terminals, AI prompts).
+  "Can you send it to Sam" stays text.
+- **Self-corrections**: "coffee at 2, actually 3" → "coffee at 3". "Tuesday, no wait, Wednesday" → "Wednesday".
+  It only fires when both sides are the same kind of value (numbers/times, weekdays, months), so ordinary "actually" is never touched.
+- **"new line"**, **"new paragraph"**, **"scratch that"**. Fillers (um, uh) are removed.
+- **Snippets**: say just the trigger ("my signature") and the expansion is typed verbatim.
+
+### What it adapts to
+
+- **On-screen context**: names, jargon and code identifiers already in the field or window title (read via Accessibility,
+  no screenshots) bias recognition for this dictation.
+- **App styles**: casual in chat apps (lowercase starts, no closing period), code-aware in editors and terminals
+  (spoken "get user name" → `getUserName` when that identifier is on screen), standard elsewhere. Override per app.
+- **Learns from your corrections**: fix a misheard word by hand after dictating and Speak adds the right spelling
+  to its vocabulary ("Learned “GEMNIsound”").
+- **Whisper mode**: slow automatic gain (up to +18 dB) for quiet, close-mic speech.
+- **Device changes** (AirPods connect, mic unplugged) mid-dictation are recovered without losing the session.
+- **Silent mic**: "Didn't hear anything" instead of silently typing nothing.
+
+Everything lives in `~/Library/Application Support/Speak/dictionary.json` (menu → *Edit dictionary, snippets & styles*):
 
 ```json
-{ "vocabulary": ["GEMNIsound", "Garchar"],          // biases recognition toward these spellings
-  "replacements": { "gemini sound": "GEMNIsound" } } // spoken phrase -> exact output
+{
+  "vocabulary":   ["GEMNIsound", "Garchar"],                 // biases recognition toward these spellings
+  "replacements": { "gemini sound": "GEMNIsound" },          // spoken phrase -> exact output, anywhere
+  "snippets":     { "my signature": "Best,\nYour Name" },    // whole utterance -> verbatim text
+  "styles":       { "com.apple.mail": "standard", "com.tinyspeck.slackmacgap": "casual" },
+  "instructions": "British spelling. Never use exclamation marks.", // Edit Mode + Claude polish preferences
+  "learned":      ["Priya"]                                   // added automatically from your corrections
+}
 ```
+
+## Speed
+
+**Live grammar.** On-device Apple Intelligence fixes punctuation and grammar. In 1.x it ran after you stopped
+talking, so the wait grew with length (2 s for a 120-word dictation). Speak 2 punctuates the stable part of the
+live transcript *while you talk*. At key-up only the last sentence plus the newest words are left. Every
+stitched result must pass an order-aware word guard: content words are never added, dropped, swapped or moved.
+If it fails, Speak falls back to the full pass.
+
+| After you stop talking (same audio, real-time feed, M-series MacBook Pro) | 1.2.1 | **2.0** |
+|---|---|---|
+| 8 s / 30 words | 912 ms | **559 ms** |
+| 16 s / 28 words (`desktop/tests/fixtures/pauses.wav`) | ~830 ms | **280 ms** |
+| 34 s / 120 words | 2,051 ms | **362–472 ms** (flat: no longer grows with length) |
+
+| Key press → microphone | 1.2.1 | **2.0** |
+|---|---|---|
+| `engine.start()` returns | 128–142 ms | **38–43 ms** (audio graph pre-built while idle; mic stays off) |
+| first audio buffer | ~240 ms | **~143 ms** (the remaining ~100 ms is the mic hardware waking; *Instant start* makes it 0) |
+
+## Versus Aqua Voice on this Mac (measured 2026-12-08)
+
+| | Aqua Voice 0.22.38 | Speak 2 |
+|---|---|---|
+| App size | 573 MB | **1.6 MB** (≈360× smaller) |
+| Memory, idle | 691 MB across 9 processes | **54 MB**, 1 process (≈13×) |
+| CPU, idle | ~1.1% | **0.0%** |
+| Mic start (Aqua's own `mic_timings.json`, n=1,539) | median 243 ms, p90 389 ms, worst 17.7 s | 143 ms first audio, 0 with instant start |
+| Recognition | cloud websocket, account, word cap / paywall on free plan | on-device, offline, unlimited |
+| Failure modes Aqua recorded on this Mac | "No internet" ×56, "Connection dropped" ×46, "Upgrade required" ×242, session time limits | none of these can happen |
+| Edit Mode / Command Mode | cloud | on-device (Apple Intelligence), Claude optional |
+| Telemetry | Sentry + PostHog | none |
 
 ## Options (menu bar)
 
-- **Instant start**: keeps the mic open with a rolling 0.5 s memory buffer, so a word you start as you press the key isn't clipped. Nothing is saved or sent while idle, but the orange mic indicator stays on. Off by default.
-- **AI polish with Claude**: after local cleanup, sends the *text only* to `claude-opus-5-5` (low effort) to fix grammar and false starts. The key lives in your Keychain. On any error, timeout (6 s) or refusal it silently falls back to the local text. Off by default; this is the only feature that sends anything off the Mac.
-- Paste uses the Command+V key for your **current keyboard layout** (Dvorak, AZERTY, "Dvorak – QWERTY ⌘" and others).
+- **Instant start**: keeps the mic open with a rolling 0.5 s memory buffer, so a word you start as you press the key isn't clipped. The orange mic indicator stays on. Off by default.
+- **AI polish with Claude** (off by default): sends the *text only* to Claude, used for polish and for Edit Mode when on. Key in the Keychain; any error falls back to on-device.
+- Every Speak 2 feature has its own toggle.
 
 ## Build
 
 ```sh
-swift test               # 11 core tests (hotkey gestures, text cleanup, smart joining)
+swift test               # 23 core tests (gestures, cleanup, commands, backtrack, styles, context, learning, guards, splicing)
 scripts/build-app.sh     # release build, signs with your Apple Development cert, installs ~/Applications/Speak.app
-build/Speak.app/Contents/MacOS/Speak --transcribe file.wav --realtime   # headless pipeline self-test + latency
+Speak --transcribe f.wav --realtime [--no-live]   # headless pipeline + latency breakdown (SPEAK_STYLE, SPEAK_CONTEXT env)
+Speak --edit "selected text" "spoken instruction" # Edit Mode on-device, timed
+Speak --ax-selftest                               # AX paths against the focused text field (insert, context, learning, selection)
+open -a Speak --args --mic-test 2 [--preload]     # live mic path + open latency, see ~/Library/Logs/Speak.log
 ```
-
-## How it compares to Aqua Voice 0.22.5 (what Speak was reverse-engineered from)
-
-Findings come from REA static analysis of `app.asar` (evidence `ev_160fad93…`), the extracted webpack bundles, and the
-`AquaMacOSBridge` Swift helper's symbols. See `docs/aqua-teardown.md`.
-
-| | Aqua Voice | Speak |
-|---|---|---|
-| Runtime | Electron 42 (Chromium + Node, 4 helper processes) + a Swift helper app (bridge) | One native Swift process |
-| App size | 572 MB | 1.3 MB |
-| Speech recognition | Streams audio to `wss://realtime.aquavoice.com` (cloud), account token required | Apple SpeechAnalyzer, on-device, offline, no account |
-| Audio path | Web Audio worklet (array spread/slice copies every 128 samples) → Opus in WASM → websocket | AVAudioEngine tap → vDSP level → one AVAudioConverter → model |
-| Latency after key-up | network round trip + server LLM "refinement" | ~40 ms measured (real-time-paced test) |
-| First-word loss | — | none: audio buffers into the analyzer stream while it starts; model stays warm for the life of the process |
-| Text insertion | clipboard paste via the bridge | Accessibility insert for native apps (clipboard untouched, undo works); otherwise a transient paste that clipboard managers skip, then the clipboard is restored |
-| Hotkey tap | active event tap in the bridge | listen-only tap: can never block or delay your typing |
-| Telemetry | Sentry + PostHog | none |
-| Privacy | audio + screen context sent to server | nothing leaves the Mac; audio never written to disk |
-| Scope | dictation + meetings, screen pen, screenshots, translation, virtual camera, MCP, CLI | dictation only |
-
-Peak memory during a dictation: 22 MB RSS / 7 MB footprint (the model runs in macOS's shared speech service).
 
 ## Layout
 
 ```
-Sources/SpeakCore/   HotkeyMachine (gesture state machine), TextCleaner, SmartJoin   — pure, tested
-Sources/Speak/       main (menu bar + controller), SpeechEngine, AudioCapture, HotkeyTap, Inserter, HUD, Store
-scripts/             build-app.sh, make-icon.swift
+Sources/SpeakCore/   HotkeyMachine, TextCleaner, SmartJoin, PauseRepair + GrammarGuard,
+                     VoiceCommands + Backtrack, WritingStyle, ContextHarvester, IdentifierMatcher,
+                     EditLearner, Splice                                   — pure, tested
+Sources/Speak/       main (menu bar + controller), Pipeline (live grammar), SpeechEngine, SmartGrammar (+ Edit Mode),
+                     AudioCapture, HotkeyTap, GlobalHotKey, Inserter, HUD, Store, Polisher, Log
 ```

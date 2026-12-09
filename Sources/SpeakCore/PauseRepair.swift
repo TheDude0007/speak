@@ -112,14 +112,54 @@ public enum GrammarGuard {
         guard !o.isEmpty, !c.isEmpty else { return false }
         let ratio = Double(c.count) / Double(o.count)
         guard ratio >= 0.6, ratio <= 1.3 || c.count <= o.count + 3 else { return false }
-        var bag: [String: Int] = [:]
-        for t in o { bag[t, default: 0] += 1 }
-        var hit = 0
-        for t in c where (bag[t] ?? 0) > 0 { bag[t]! -= 1; hit += 1 }
+        // Words must match *in order*; content-word changes are capped, so the model
+        // can fix "goes" -> "go" or "GW one" -> "GW1" but cannot move phrases around.
+        let (missing, added) = align(o, c)
+        let hit = o.count - missing.count
         guard Double(hit) / Double(c.count) >= 0.8 else { return false }   // no invented content
-        // No dropped words: every removed word must be replaced (e.g. "goes" -> "go"),
-        // with slack of one per 15 words for merges like "GW one" -> "GW1".
-        let missing = o.count - hit, added = c.count - hit
-        return missing - added <= o.count / 15
+        let contentChanges = max(missing.filter { !functionWords.contains($0) }.count,
+                                 added.filter { !functionWords.contains($0) }.count)
+        guard contentChanges <= max(1, o.count / 10) else { return false }
+        // No dropped words: every removed word must be replaced, with slack of one per 15.
+        return missing.count - added.count <= o.count / 15
+    }
+
+    /// Words of `o` not kept, and words of `c` that are new, under an in-order (LCS) alignment.
+    static func align(_ o: [String], _ c: [String]) -> (missing: [String], added: [String]) {
+        let n = o.count, m = c.count
+        var dp = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            for j in stride(from: m - 1, through: 0, by: -1) {
+                dp[i][j] = o[i] == c[j] ? dp[i + 1][j + 1] + 1 : max(dp[i + 1][j], dp[i][j + 1])
+            }
+        }
+        var missing: [String] = [], added: [String] = []
+        var i = 0, j = 0
+        while i < n && j < m {
+            if o[i] == c[j] { i += 1; j += 1 }
+            else if dp[i + 1][j] >= dp[i][j + 1] { missing.append(o[i]); i += 1 }
+            else { added.append(c[j]); j += 1 }
+        }
+        missing += o[i...]; added += c[j...]
+        return (missing, added)
+    }
+
+    /// Words a punctuation/grammar fix may legitimately add or drop.
+    static let functionWords: Set<String> = [
+        "a", "an", "the", "and", "or", "but", "so", "to", "of", "in", "on", "at", "for", "with", "is", "are", "was",
+        "were", "be", "that", "s",
+    ]
+
+    /// Order-aware and much tighter: for punctuating pieces of a transcript. Every
+    /// content word must survive unchanged and in order; only small function words
+    /// ("go to the studio [and] record") may be added or dropped, at most one per 12.
+    public static func strict(original: String, corrected: String) -> Bool {
+        let o = tokens(original), c = tokens(corrected)
+        guard !o.isEmpty, !c.isEmpty else { return o.isEmpty && c.isEmpty }
+        let (missing, added) = align(o, c)
+        let edits = missing + added
+        let n = o.count
+        guard edits.allSatisfy(functionWords.contains) else { return false }
+        return edits.count <= max(1, n / 12)
     }
 }

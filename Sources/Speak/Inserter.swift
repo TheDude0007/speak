@@ -28,7 +28,7 @@ enum Inserter {
         _ = AXIsProcessTrustedWithOptions(opts)
     }
 
-    private static func focusedElement() -> AXUIElement? {
+    static func focusedElement() -> AXUIElement? {
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.15)
         var value: CFTypeRef?
@@ -39,7 +39,7 @@ enum Inserter {
         return el
     }
 
-    private static func selectedRange(_ el: AXUIElement) -> CFRange? {
+    static func selectedRange(_ el: AXUIElement) -> CFRange? {
         var v: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &v) == .success,
               let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
@@ -88,9 +88,117 @@ enum Inserter {
 
     @discardableResult
     static func insert(_ text: String) -> Method {
-        if isTrusted, axEligible(), insertViaAX(text) { return .accessibility }
-        paste(text)
-        return .paste
+        let el = isTrusted ? focusedElement() : nil
+        let loc = el.flatMap(selectedRange)?.location
+        let method: Method
+        if isTrusted, axEligible(), insertViaAX(text) { method = .accessibility } else { paste(text); method = .paste }
+        if let el, let loc { lastInsertion = Insertion(element: el, location: loc, text: text, at: Date()) }
+        else {
+            // Caret unknown beforehand: find the text just before the caret once it has landed.
+            lastInsertion = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + (method == .paste ? 0.3 : 0.02)) { locateAfterInsert(text) }
+        }
+        return method
+    }
+
+    // MARK: - Speak 2: focus snapshot, context, learning
+
+    struct Snapshot {
+        var selection: String?          // non-empty selected text (Edit Mode target)
+        var wholeSingleLineField = false // e.g. a focused URL bar: selection is incidental
+        var context = ""                // nearby text + window title, for vocabulary biasing
+        var bundleID: String?
+        var appName: String?
+    }
+
+    /// Electron/Chromium build their accessibility tree only when asked. Asking once
+    /// per process makes selection, caret context and AX insert work there too.
+    private static var axEnabledPIDs: Set<pid_t> = []
+    static func enableAccessibility(for app: NSRunningApplication) {
+        let pid = app.processIdentifier
+        guard !axEnabledPIDs.contains(pid) else { return }
+        axEnabledPIDs.insert(pid)
+        let el = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(el, 0.1)
+        AXUIElementSetAttributeValue(el, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(el, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
+
+    private static func string(_ el: AXUIElement, _ attr: String) -> String? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success else { return nil }
+        return v as? String
+    }
+
+    static func string(in el: AXUIElement, location: Int, length: Int) -> String? {
+        var range = CFRange(location: max(0, location), length: max(0, length))
+        guard let axRange = AXValueCreate(.cfRange, &range) else { return nil }
+        var v: CFTypeRef?
+        if AXUIElementCopyParameterizedAttributeValue(el, kAXStringForRangeParameterizedAttribute as CFString, axRange, &v) == .success,
+           let s = v as? String { return s }
+        if let whole = string(el, kAXValueAttribute) as NSString? {
+            let loc = min(range.location, whole.length)
+            return whole.substring(with: NSRange(location: loc, length: min(range.length, whole.length - loc)))
+        }
+        return nil
+    }
+
+    /// One pass over the focused element (≈1–5 ms; 150 ms worst-case AX timeout).
+    static func snapshot(wantContext: Bool) -> Snapshot {
+        var snap = Snapshot()
+        let app = NSWorkspace.shared.frontmostApplication
+        snap.bundleID = app?.bundleIdentifier
+        snap.appName = app?.localizedName
+        guard isTrusted else { return snap }
+        if let app, !axEligible() { enableAccessibility(for: app) }
+        guard let el = focusedElement() else { return snap }
+        if let sel = string(el, kAXSelectedTextAttribute), !sel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, sel.count <= 20_000 {
+            snap.selection = sel
+            if string(el, kAXRoleAttribute) == (kAXTextFieldRole as String), let n = charCount(el), n == (sel as NSString).length {
+                snap.wholeSingleLineField = true
+            }
+        }
+        guard wantContext else { return snap }
+        var parts: [String] = []
+        if let r = selectedRange(el) {
+            let start = max(0, r.location - 2000)
+            if let s = string(in: el, location: start, length: r.location - start + r.length + 400) { parts.append(s) }
+        }
+        var win: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &win) == .success, let win,
+           CFGetTypeID(win) == AXUIElementGetTypeID(), let title = string(win as! AXUIElement, kAXTitleAttribute) {
+            parts.append(title)
+        }
+        snap.context = parts.joined(separator: "\n")
+        return snap
+    }
+
+    struct Insertion { let element: AXUIElement; let location: Int; let text: String; let at: Date }
+
+    private static func locateAfterInsert(_ text: String) {
+        guard let el = focusedElement(), let sel = selectedRange(el) else { return }
+        let len = (text as NSString).length
+        let loc = sel.location - len
+        guard loc >= 0, string(in: el, location: loc, length: len) == text else { return }
+        lastInsertion = Insertion(element: el, location: loc, text: text, at: Date())
+    }
+    static var lastInsertion: Insertion?
+
+    /// What the field holds now where Speak typed last time (with a little context).
+    static func currentTextAtLastInsertion() -> (inserted: String, now: String)? {
+        guard let ins = lastInsertion, Date().timeIntervalSince(ins.at) < 600 else { return nil }
+        AXUIElementSetMessagingTimeout(ins.element, 0.15)
+        let len = (ins.text as NSString).length
+        guard let now = string(in: ins.element, location: ins.location - 40, length: len + 120) else { return nil }
+        return (ins.text, now)
+    }
+
+    static func pressReturn() {
+        let src = CGEventSource(stateID: .privateState)
+        let down = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true)
+        let up = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false)
+        down?.post(tap: .cghidEventTap)
+        up?.post(tap: .cghidEventTap)
     }
 
     private static func insertViaAX(_ text: String) -> Bool {

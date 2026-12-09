@@ -31,27 +31,101 @@ final class Store {
     var smartGrammar: Bool { get { bool("smartGrammar", default: true) } set { d.set(newValue, forKey: "smartGrammar") } }
     var aiPolish: Bool { get { bool("aiPolish", default: false) } set { d.set(newValue, forKey: "aiPolish") } }
     var instantStart: Bool { get { bool("instantStart", default: false) } set { d.set(newValue, forKey: "instantStart") } }
+    // Speak 2
+    var editMode: Bool { bool("editMode", default: true) }
+    var voiceCommands: Bool { bool("voiceCommands", default: true) }
+    var backtrack: Bool { bool("backtrack", default: true) }
+    var contextAware: Bool { bool("contextAware", default: true) }
+    var autoLearn: Bool { bool("autoLearn", default: true) }
+    var appStyles: Bool { bool("appStyles", default: true) }
+    var whisperMode: Bool { bool("whisperMode", default: false) }
+    var speculative: Bool { bool("speculative", default: true) }
+
+    // MARK: stats (words dictated, speaking time)
+    func recordStats(words: Int, seconds: Double) {
+        d.set(d.integer(forKey: "statWords") + words, forKey: "statWords")
+        d.set(d.double(forKey: "statSeconds") + seconds, forKey: "statSeconds")
+        d.set(d.integer(forKey: "statSessions") + 1, forKey: "statSessions")
+    }
+    var statsLine: String? {
+        let w = d.integer(forKey: "statWords"), sec = d.double(forKey: "statSeconds")
+        guard w > 0, sec > 1 else { return nil }
+        let wpm = Double(w) / (sec / 60)
+        let savedMin = max(0, Double(w) / 40 - sec / 60)   // vs. typing at 40 wpm
+        let f = NumberFormatter(); f.numberStyle = .decimal
+        return "\(f.string(from: w as NSNumber) ?? "\(w)") words · \(Int(wpm)) wpm · \(Int(savedMin)) min saved"
+    }
 
     // MARK: dictionary
     struct Dictionary: Codable {
         var vocabulary: [String]
         var replacements: [String: String]
+        /// Whole-utterance voice shortcuts: say the trigger alone, get the text verbatim.
+        var snippets: [String: String] = [:]
+        /// Per-app writing style overrides: bundle id -> standard | casual | code.
+        var styles: [String: WritingStyle] = [:]
+        /// Standing preferences for Edit Mode and Claude polish ("British spelling", ...).
+        var instructions: String = ""
+        /// Words Speak learned from your corrections (edit or delete freely).
+        var learned: [String] = []
+
+        init(vocabulary: [String], replacements: [String: String], snippets: [String: String] = [:],
+             styles: [String: WritingStyle] = [:], instructions: String = "", learned: [String] = []) {
+            self.vocabulary = vocabulary; self.replacements = replacements; self.snippets = snippets
+            self.styles = styles; self.instructions = instructions; self.learned = learned
+        }
+        init(from dec: Decoder) throws {
+            let c = try dec.container(keyedBy: CodingKeys.self)
+            vocabulary = try c.decodeIfPresent([String].self, forKey: .vocabulary) ?? []
+            replacements = try c.decodeIfPresent([String: String].self, forKey: .replacements) ?? [:]
+            snippets = try c.decodeIfPresent([String: String].self, forKey: .snippets) ?? [:]
+            styles = (try? c.decodeIfPresent([String: WritingStyle].self, forKey: .styles)) ?? [:]
+            instructions = try c.decodeIfPresent(String.self, forKey: .instructions) ?? ""
+            learned = try c.decodeIfPresent([String].self, forKey: .learned) ?? []
+        }
+        var biasing: [String] { Array(NSOrderedSet(array: vocabulary + learned).array as! [String]) }
+    }
+
+    func save(_ dict: Dictionary) {
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? enc.encode(dict).write(to: dictionaryURL, options: .atomic)
+        dictCache = nil
+    }
+
+    /// Adds words learned from a correction; returns the ones that were new.
+    func learn(_ words: [String]) -> [String] {
+        var dict = dictionary()
+        let known = Set((dict.vocabulary + dict.learned).map { $0.lowercased() })
+        let new = words.filter { !known.contains($0.lowercased()) }
+        guard !new.isEmpty else { return [] }
+        dict.learned.append(contentsOf: new)
+        if dict.learned.count > 300 { dict.learned.removeFirst(dict.learned.count - 300) }
+        save(dict)
+        return new
     }
     private var dictCache: (Date, Dictionary)?
 
     func dictionary() -> Dictionary {
         let fm = FileManager.default
         if !fm.fileExists(atPath: dictionaryURL.path) {
-            let template = Dictionary(
+            save(Dictionary(
                 vocabulary: ["Speak"],
-                replacements: ["smiley face": "🙂"])
-            let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try? enc.encode(template).write(to: dictionaryURL)
+                replacements: ["smiley face": "🙂"],
+                snippets: ["my signature": "Best,\nYour Name"],
+                styles: ["com.apple.mail": .standard]))
         }
         let mtime = (try? fm.attributesOfItem(atPath: dictionaryURL.path)[.modificationDate] as? Date) ?? .distantPast
         if let (t, cached) = dictCache, t == mtime { return cached }
         let parsed = (try? Data(contentsOf: dictionaryURL)).flatMap { try? JSONDecoder().decode(Dictionary.self, from: $0) }
             ?? Dictionary(vocabulary: [], replacements: [:])
+        // Upgrade a 1.x file so the new sections are visible to edit.
+        if let data = try? Data(contentsOf: dictionaryURL), !(String(data: data, encoding: .utf8) ?? "").contains("\"snippets\""),
+           (try? JSONDecoder().decode(Dictionary.self, from: data)) != nil {
+            var up = parsed
+            up.snippets = ["my signature": "Best,\nYour Name"]
+            save(up)
+            return up
+        }
         dictCache = (mtime, parsed)
         return parsed
     }

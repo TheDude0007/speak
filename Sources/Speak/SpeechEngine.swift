@@ -85,10 +85,10 @@ final class SpeechEngine {
         }
     }
 
-    func makeSession(vocabulary: [String]) -> DictationSession? {
+    func makeSession(vocabulary: [String], context: (@Sendable () async -> [String])? = nil) -> DictationSession? {
         guard isReady, let analyzerFormat else { return nil }
         let module = makeModule()
-        return DictationSession(module: module, format: analyzerFormat, vocabulary: vocabulary)
+        return DictationSession(module: module, format: analyzerFormat, vocabulary: vocabulary, context: context)
     }
 
     var engineName: String { useSpeechTranscriber ? "SpeechTranscriber" : "DictationTranscriber" }
@@ -110,7 +110,10 @@ final class DictationSession {
     /// Called on an arbitrary thread with the full live transcript (final + volatile).
     var onPartial: ((String) -> Void)?
 
-    init(module: any SpeechModule, format: AVAudioFormat, vocabulary: [String]) {
+    /// Words used to bias recognition this time (for the log / tests).
+    private(set) var biasTerms: [String] = []
+
+    init(module: any SpeechModule, format: AVAudioFormat, vocabulary: [String], context: (@Sendable () async -> [String])? = nil) {
         self.format = format
         let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .unbounded)
         continuation = cont
@@ -126,10 +129,19 @@ final class DictationSession {
         }
 
         let analyzer = self.analyzer
-        runTask = Task {
-            if !vocabulary.isEmpty {
+        runTask = Task { [weak self] in
+            // Audio keeps queueing in `stream` meanwhile, so nothing is lost while
+            // on-screen context is gathered (a few ms; AX timeouts cap it at 150 ms).
+            var terms = vocabulary
+            if let context {
+                let seen = Set(terms.map { $0.lowercased() })
+                terms += await context().filter { !seen.contains($0.lowercased()) }
+            }
+            terms = Array(terms.prefix(100))
+            self?.biasTerms = terms
+            if !terms.isEmpty {
                 let ctx = AnalysisContext()
-                ctx.contextualStrings[.general] = vocabulary
+                ctx.contextualStrings[.general] = terms
                 try? await analyzer.setContext(ctx)
             }
             try? await analyzer.start(inputSequence: stream)
@@ -183,6 +195,12 @@ final class DictationSession {
 
     /// End of speech: flush the model and return the final transcript.
     func finish() async -> String {
+        // People let go of the key as the last word ends. 300 ms of silence lets the
+        // model commit that word instead of dropping it (costs ~2 ms to process).
+        if let pad = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(format.sampleRate * 0.3)) {
+            pad.frameLength = pad.frameCapacity   // zero-filled
+            continuation.yield(AnalyzerInput(buffer: pad))
+        }
         continuation.finish()
         await runTask.value
         try? await analyzer.finalizeAndFinishThroughEndOfInput()

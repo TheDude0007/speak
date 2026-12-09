@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		0BFBD634CFAB6F2F1CFA2C3A /* AudioCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = B43F8F89549769228A8D9FDF /* AudioCapture.swift */; };
+		0E8497E3609061DD3010C25F /* VoiceCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94963DEE09CC25E9D4BB3F3B /* VoiceCommands.swift */; };
+		13AC47AB400ECD9F9595B368 /* Log.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94EAACCBE490251107F8E201 /* Log.swift */; };
 		1777F1D6A306E52BF3EC534F /* HotkeyMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EBCA16FE674107477F0EDD3 /* HotkeyMachine.swift */; };
 		1A5707421595941024A2B2F0 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0DDC7C3DBAB44218DF000F6A /* Assets.xcassets */; };
 		2A7300860A79A0BE0D6EB0D1 /* Polisher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26457DF7846D01538F0A1908 /* Polisher.swift */; };
@@ -15,6 +17,7 @@
 		30CA2B948BE0418EDF9D0AFE /* TextCleaner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A346CABB2165122CC8B02D8 /* TextCleaner.swift */; };
 		330B91D642BD473979B1B354 /* SharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4DCCE8113E41F3904B9E85B /* SharedStore.swift */; };
 		3329B5B6789D3957F0C25EC6 /* HotkeyMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EBCA16FE674107477F0EDD3 /* HotkeyMachine.swift */; };
+		3D6EC6F47FEE8AE00C132382 /* Context.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5F3D2FDA2BDB1F5FB7367A6 /* Context.swift */; };
 		49818E2ABA703FDAC5CB384A /* PauseRepair.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB3A583DCA3806528A2ED6EA /* PauseRepair.swift */; };
 		57577DDC8F00592323970CB1 /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74E0B3644E674723125BF4B2 /* KeyboardViewController.swift */; };
 		61590898A83A5C66D5A614DD /* SharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4DCCE8113E41F3904B9E85B /* SharedStore.swift */; };
@@ -22,8 +25,10 @@
 		783D15BED7766E7A46A9D71A /* SmartGrammar.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBFBB77A8ED039D044635CDC /* SmartGrammar.swift */; };
 		8824EE5883DB293D11D4500B /* PauseRepair.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB3A583DCA3806528A2ED6EA /* PauseRepair.swift */; };
 		8CE07341CE4C266513BA6C85 /* DictationModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B5BE9AFFCC96678BA2EA299 /* DictationModel.swift */; };
+		A5FF343472F76B667711AD00 /* VoiceCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94963DEE09CC25E9D4BB3F3B /* VoiceCommands.swift */; };
 		D51CA5B1A93D7533D6805B04 /* SpeechEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5D356F14DEEA5B577310029 /* SpeechEngine.swift */; };
 		E6918F6E52A6D8832D2B1664 /* TextCleaner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A346CABB2165122CC8B02D8 /* TextCleaner.swift */; };
+		F615A139E260F202BF22E457 /* Context.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5F3D2FDA2BDB1F5FB7367A6 /* Context.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -60,7 +65,10 @@
 		67F0C7029AA270D90D9F1389 /* SpeakKeyboard.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = SpeakKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		74E0B3644E674723125BF4B2 /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewController.swift; sourceTree = "<group>"; };
 		7EBCA16FE674107477F0EDD3 /* HotkeyMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotkeyMachine.swift; sourceTree = "<group>"; };
+		94963DEE09CC25E9D4BB3F3B /* VoiceCommands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCommands.swift; sourceTree = "<group>"; };
+		94EAACCBE490251107F8E201 /* Log.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Log.swift; sourceTree = "<group>"; };
 		A5D356F14DEEA5B577310029 /* SpeechEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechEngine.swift; sourceTree = "<group>"; };
+		A5F3D2FDA2BDB1F5FB7367A6 /* Context.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Context.swift; sourceTree = "<group>"; };
 		B1B468EF565379E7AB3E3EBA /* SpeakApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakApp.swift; sourceTree = "<group>"; };
 		B43F8F89549769228A8D9FDF /* AudioCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioCapture.swift; sourceTree = "<group>"; };
 		C4C1F9AF5E3410FCE2545945 /* SpeakKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = SpeakKeyboard.entitlements; sourceTree = "<group>"; };
@@ -76,6 +84,7 @@
 			isa = PBXGroup;
 			children = (
 				B43F8F89549769228A8D9FDF /* AudioCapture.swift */,
+				94EAACCBE490251107F8E201 /* Log.swift */,
 				26457DF7846D01538F0A1908 /* Polisher.swift */,
 				FBFBB77A8ED039D044635CDC /* SmartGrammar.swift */,
 				A5D356F14DEEA5B577310029 /* SpeechEngine.swift */,
@@ -144,9 +153,11 @@
 		D1DFBD77D5F89CF910787C56 /* SpeakCore */ = {
 			isa = PBXGroup;
 			children = (
+				A5F3D2FDA2BDB1F5FB7367A6 /* Context.swift */,
 				7EBCA16FE674107477F0EDD3 /* HotkeyMachine.swift */,
 				DB3A583DCA3806528A2ED6EA /* PauseRepair.swift */,
 				3A346CABB2165122CC8B02D8 /* TextCleaner.swift */,
+				94963DEE09CC25E9D4BB3F3B /* VoiceCommands.swift */,
 			);
 			path = SpeakCore;
 			sourceTree = "<group>";
@@ -257,8 +268,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				0BFBD634CFAB6F2F1CFA2C3A /* AudioCapture.swift in Sources */,
+				F615A139E260F202BF22E457 /* Context.swift in Sources */,
 				8CE07341CE4C266513BA6C85 /* DictationModel.swift in Sources */,
 				1777F1D6A306E52BF3EC534F /* HotkeyMachine.swift in Sources */,
+				13AC47AB400ECD9F9595B368 /* Log.swift in Sources */,
 				8824EE5883DB293D11D4500B /* PauseRepair.swift in Sources */,
 				2A7300860A79A0BE0D6EB0D1 /* Polisher.swift in Sources */,
 				61590898A83A5C66D5A614DD /* SharedStore.swift in Sources */,
@@ -266,6 +279,7 @@
 				2F9C6558FC3174B3F30914E3 /* SpeakApp.swift in Sources */,
 				D51CA5B1A93D7533D6805B04 /* SpeechEngine.swift in Sources */,
 				30CA2B948BE0418EDF9D0AFE /* TextCleaner.swift in Sources */,
+				0E8497E3609061DD3010C25F /* VoiceCommands.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -273,11 +287,13 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				3D6EC6F47FEE8AE00C132382 /* Context.swift in Sources */,
 				3329B5B6789D3957F0C25EC6 /* HotkeyMachine.swift in Sources */,
 				57577DDC8F00592323970CB1 /* KeyboardViewController.swift in Sources */,
 				49818E2ABA703FDAC5CB384A /* PauseRepair.swift in Sources */,
 				330B91D642BD473979B1B354 /* SharedStore.swift in Sources */,
 				E6918F6E52A6D8832D2B1664 /* TextCleaner.swift in Sources */,
+				A5FF343472F76B667711AD00 /* VoiceCommands.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

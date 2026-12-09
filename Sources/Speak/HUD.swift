@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 final class HUDModel: ObservableObject {
-    enum Mode { case listening, handsFree, finishing, message }
+    enum Mode { case listening, handsFree, editing, finishing, message }
     @Published var mode: Mode = .listening
     @Published var level: CGFloat = 0
     @Published var text: String = ""
@@ -101,6 +101,8 @@ struct HUDView: View {
         case .listening, .handsFree:
             if model.showText, !model.text.isEmpty { return model.text }
             return model.mode == .handsFree ? "Hands-free — tap key to finish" : "Listening…"
+        case .editing:
+            return model.text.isEmpty ? "Edit selection — say the change" : "Edit: " + model.text
         case .finishing: return model.text.isEmpty ? "…" : model.text
         case .message: return model.text
         }
@@ -108,12 +110,12 @@ struct HUDView: View {
 
     @ViewBuilder private var indicator: some View {
         switch model.mode {
-        case .listening, .handsFree:
+        case .listening, .handsFree, .editing:
             HStack(spacing: 3) {
                 ForEach(0..<5, id: \.self) { i in
                     let shape: [CGFloat] = [0.45, 0.75, 1.0, 0.75, 0.45]
                     Capsule()
-                        .fill(model.mode == .handsFree ? Color.orange : Color.accentColor)
+                        .fill(model.mode == .handsFree ? Color.orange : model.mode == .editing ? Color.purple : Color.accentColor)
                         .frame(width: 4, height: max(4, 22 * model.level * shape[i]))
                 }
             }
