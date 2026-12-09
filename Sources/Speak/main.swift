@@ -127,6 +127,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cfg.claude = store.aiPolish && Keychain.apiKey != nil
         cfg.grammar = store.smartGrammar && SmartGrammar.shared.isAvailable
         cfg.engineNeedsPeriod = engine.aiPunctuation
+    cfg.finalPeriod = ProcessInfo.processInfo.environment["SPEAK_FINAL_PERIOD"] != nil
+        cfg.finalPeriod = store.finalPeriod
         cfg.appName = front?.localizedName
         let p = Pipeline(cfg)
         pipeline = p
@@ -363,6 +365,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sg = item("Smart grammar & punctuation (on-device AI)", #selector(toggle(_:)), state: store.smartGrammar, obj: "smartGrammar")
         if let why = SmartGrammar.shared.unavailableReason { sg.title += " — \(why)"; sg.isEnabled = false }
         menu.addItem(sg)
+        menu.addItem(item("End each dictation with a period", #selector(toggle(_:)), state: store.finalPeriod, obj: "finalPeriod"))
         menu.addItem(item("Remove filler words (um, uh)", #selector(toggle(_:)), state: store.removeFillers, obj: "removeFillers"))
         menu.addItem(item("Smart spacing & capitals", #selector(toggle(_:)), state: store.smartSpacing, obj: "smartSpacing"))
         menu.addItem(item("Show live transcript", #selector(toggle(_:)), state: store.liveText, obj: "liveText"))
@@ -415,7 +418,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggle(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        let v = !store.bool(key, default: !["aiPolish", "instantStart", "whisperMode"].contains(key))
+        let v = !store.bool(key, default: !["aiPolish", "instantStart", "whisperMode", "finalPeriod"].contains(key))
         UserDefaults.standard.set(v, forKey: key)
         if key == "liveText" { hud.model.showText = v }
         if key == "instantStart" { armInstantStart() }

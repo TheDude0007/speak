@@ -147,3 +147,16 @@ public enum Backtrack {
         return w.joined(separator: " ")
     }
 }
+
+public enum FinalPunctuation {
+    /// "Sounds good." -> "Sounds good"; keeps "?", "!", "..." / "…", and sentence breaks inside the text.
+    /// A period tucked inside a closing quote or bracket goes too: `He said "go."` -> `He said "go"`.
+    public static func dropFinalPeriod(_ s: String) -> String {
+        var t = s
+        while let l = t.last, l.isWhitespace { t.removeLast() }
+        var closers = ""
+        while let l = t.last, "\"”’')]".contains(l) { closers.insert(l, at: closers.startIndex); t.removeLast() }
+        if t.hasSuffix("."), !t.hasSuffix("..") { t.removeLast() }
+        return t + closers
+    }
+}

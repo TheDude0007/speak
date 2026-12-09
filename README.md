@@ -23,6 +23,7 @@ with every speed claim measured (numbers below; method in `docs/v2-research.md`)
   "Can you send it to Sam" stays text.
 - **Self-corrections**: "coffee at 2, actually 3" → "coffee at 3". "Tuesday, no wait, Wednesday" → "Wednesday".
   It only fires when both sides are the same kind of value (numbers/times, weekdays, months), so ordinary "actually" is never touched.
+- **No period at the end** of a dictation (a word or phrase is typed bare; sentence breaks inside a longer dictation stay; `?` and `!` stay). Menu → *End each dictation with a period* turns it back on.
 - **"new line"**, **"new paragraph"**, **"scratch that"**. Fillers (um, uh) are removed.
 - **Snippets**: say just the trigger ("my signature") and the expansion is typed verbatim.
 
@@ -92,7 +93,7 @@ If it fails, Speak falls back to the full pass.
 ## Build
 
 ```sh
-swift test               # 23 core tests (gestures, cleanup, commands, backtrack, styles, context, learning, guards, splicing)
+swift test               # 24 core tests (gestures, cleanup, commands, backtrack, styles, context, learning, guards, splicing)
 scripts/build-app.sh     # release build, signs with your Apple Development cert, installs ~/Applications/Speak.app
 Speak --transcribe f.wav --realtime [--no-live]   # headless pipeline + latency breakdown (SPEAK_STYLE, SPEAK_CONTEXT env)
 Speak --edit "selected text" "spoken instruction" # Edit Mode on-device, timed

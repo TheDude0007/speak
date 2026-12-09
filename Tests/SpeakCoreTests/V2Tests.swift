@@ -101,4 +101,15 @@ final class V2Tests: XCTestCase {
         XCTAssertTrue(GrammarGuard.strict(original: String(repeating: "word ", count: 24) + "go to the studio record it",
                                           corrected: String(repeating: "word ", count: 24) + "go to the studio and record it."))
     }
+
+    func testDropFinalPeriod() {
+        XCTAssertEqual(FinalPunctuation.dropFinalPeriod("Sounds good."), "Sounds good")
+        XCTAssertEqual(FinalPunctuation.dropFinalPeriod("Hello."), "Hello")
+        XCTAssertEqual(FinalPunctuation.dropFinalPeriod("I'll be there. See you at three."), "I'll be there. See you at three")
+        XCTAssertEqual(FinalPunctuation.dropFinalPeriod("Are you coming?"), "Are you coming?")
+        XCTAssertEqual(FinalPunctuation.dropFinalPeriod("Wow!"), "Wow!")
+        XCTAssertEqual(FinalPunctuation.dropFinalPeriod("Wait..."), "Wait...")
+        XCTAssertEqual(FinalPunctuation.dropFinalPeriod("He said \"go.\""), "He said \"go\"")
+        XCTAssertEqual(FinalPunctuation.dropFinalPeriod("no period"), "no period")
+    }
 }

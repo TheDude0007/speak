@@ -20,6 +20,7 @@ final class Pipeline {
         var backtrack = true
         var grammar = false          // on-device Apple Intelligence pass
         var engineNeedsPeriod = false // dictation engine leaves the last sentence open
+        var finalPeriod = false       // end each dictation with a period (off: never)
         var claude = false
         var appName: String?
     }
@@ -96,7 +97,11 @@ final class Pipeline {
         }
         out.grammarMs = Int(Date().timeIntervalSince(t0) * 1000)
         cancel()
-        if !polished, config.engineNeedsPeriod, let last = text.last, !".!?…:;\"”)".contains(last) { text += "." }
+        if config.finalPeriod {
+            if !polished, config.engineNeedsPeriod, let last = text.last, !".!?…:;\"”)".contains(last) { text += "." }
+        } else {
+            text = FinalPunctuation.dropFinalPeriod(text)
+        }
         text = config.style.apply(text)
         if config.style == .code, !config.identifiers.isEmpty { text = IdentifierMatcher.apply(text, identifiers: config.identifiers) }
         out.text = text

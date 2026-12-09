@@ -40,6 +40,8 @@ final class Store {
     var appStyles: Bool { bool("appStyles", default: true) }
     var whisperMode: Bool { bool("whisperMode", default: false) }
     var speculative: Bool { bool("speculative", default: true) }
+    /// Off by default: no period at the end of a dictation (sentence breaks inside it stay).
+    var finalPeriod: Bool { bool("finalPeriod", default: false) }
 
     // MARK: stats (words dictated, speaking time)
     func recordStats(words: Int, seconds: Double) {
