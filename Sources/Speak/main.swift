@@ -23,6 +23,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: lifecycle
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        Log.scrubOldTranscripts()
+        _ = store.history   // encrypts a pre-3.0 history file right away
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         setIcon(recording: false)
         let menu = NSMenu()
@@ -104,6 +106,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var snapTask: Task<Inserter.Snapshot, Never>?
     private var editTarget: String?
     private var keyDownAt: CFTimeInterval = 0
+    private var micID = ""
     private var learnWork: [DispatchWorkItem] = []
 
     private func beginDictation() {
@@ -116,7 +119,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         snapTask = snap
         editTarget = nil
         let ctx: (@Sendable () async -> [String])? = wantContext ? { @Sendable () async -> [String] in let v = await snap.value; return ContextHarvester.terms(from: v.context) } : nil
-        guard let s = engine.makeSession(vocabulary: dict.biasing, context: ctx) else {
+        micID = store.voiceLock ? Microphone.currentID : ""
+        guard let s = engine.makeSession(vocabulary: dict.biasing, context: ctx, voiceLock: store.voiceLock, profile: store.voice(mic: micID)) else {
             Log.write("begin: engine not ready (\(engineStatus))")
             machine.reset()
             hud.flash(engineStatus)
@@ -184,11 +188,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hud.show(.finishing, text: hud.model.text)
         let t0 = CACurrentMediaTime()
         let snapTask = self.snapTask
+        let mic = micID
         let editTarget = self.editTarget
         Task { @MainActor in
             let raw = await s.finish()
             let tRaw = CACurrentMediaTime()
-            Log.write("raw: \(raw.debugDescription) (bias \(s.biasTerms.count) terms)")
+            Log.write("raw: \(Log.redact(raw)) (bias \(s.biasTerms.count) terms)")
             guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 p.cancel()
                 if peak < 0.002, spoke > 0.6 {
@@ -216,10 +221,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let ms = Int((CACurrentMediaTime() - t0) * 1000)
             lastLatencyMs = ms
-            Log.write("inserted via \(method.rawValue) [\(out.source), finalize \(Int((tRaw - t0) * 1000)) ms, grammar \(out.grammarMs) ms, reused \(out.speculatedWords) words from \(p.speculationRuns) live passes, total \(ms) ms\(out.pressReturn ? ", +Return" : "")]: \(text.debugDescription)")
-            store.add(.init(date: Date(), text: out.text, raw: raw, latencyMs: ms, app: p.config.appName))
+            Log.write("inserted via \(method.rawValue) [\(out.source), finalize \(Int((tRaw - t0) * 1000)) ms, grammar \(out.grammarMs) ms, reused \(out.speculatedWords) words from \(p.speculationRuns) live passes, total \(ms) ms\(out.pressReturn ? ", +Return" : "")]: \(Log.redact(text))")
+            let removed = s.voiceLockDropped
+            store.add(.init(date: Date(), text: out.text, raw: raw, latencyMs: ms, app: p.config.appName, heard: removed.isEmpty ? nil : s.unfiltered))
+            if let map = s.voiceMap { store.learnVoice(map, mic: mic) }
             store.recordStats(words: Splice.wordCount(out.text), seconds: spoke)
-            hud.hide(after: 0.05)
+            if removed.isEmpty { hud.hide(after: 0.05) } else {
+                Log.write("voice lock: removed \(removed.count) words")
+                hud.flash("Voice Lock left out \(removed.count) word\(removed.count == 1 ? "" : "s") from another voice. They're in the Speak menu.", seconds: 2.5)
+            }
             if store.autoLearn { scheduleLearning() }
         }
     }
@@ -239,7 +249,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let method = Inserter.insert(result)
         let ms = Int((CACurrentMediaTime() - t0) * 1000)
         lastLatencyMs = ms
-        Log.write("edit via \(method.rawValue) in \(ms) ms: \(instruction.debugDescription) -> \(result.debugDescription)")
+        Log.write("edit via \(method.rawValue) in \(ms) ms: \(Log.redact(instruction)) -> \(Log.redact(result))")
         store.add(.init(date: Date(), text: result, raw: "[edit] " + instruction, latencyMs: ms, app: NSWorkspace.shared.frontmostApplication?.localizedName))
         hud.hide(after: 0.05)
     }
@@ -266,7 +276,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let new = self.store.learn(fixes.map(\.to))
                 Inserter.lastInsertion = nil
                 guard !new.isEmpty else { return }
-                Log.write("learned from your edit: \(fixes.map { "\($0.from) -> \($0.to)" })")
+                Log.write("learned from your edit: \(fixes.count) word(s)")
                 if self.session == nil { self.hud.flash("Learned “\(new.joined(separator: "”, “"))”", seconds: 1.6) }
             }
         }
@@ -373,6 +383,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("End each dictation with a period", #selector(toggle(_:)), state: store.finalPeriod, obj: "finalPeriod"))
         menu.addItem(item("Remove filler words (um, uh)", #selector(toggle(_:)), state: store.removeFillers, obj: "removeFillers"))
         menu.addItem(item("Smart spacing & capitals", #selector(toggle(_:)), state: store.smartSpacing, obj: "smartSpacing"))
+        let vl = item("Voice Lock: type only my voice", #selector(toggle(_:)), state: store.voiceLock, obj: "voiceLock")
+        if store.voiceLock {
+            let v = store.voice(mic: Microphone.currentID)
+            if v?.isMature != true { vl.title += " — learning, \(Int(v?.seconds ?? 0)) of 12 s" }
+        }
+        menu.addItem(vl)
+        menu.addItem(item("Forget my voice", #selector(forgetVoice)))
         menu.addItem(item("Show live transcript", #selector(toggle(_:)), state: store.liveText, obj: "liveText"))
         menu.addItem(item("Sounds", #selector(toggle(_:)), state: store.sounds, obj: "sounds"))
         menu.addItem(item("Keep history", #selector(toggle(_:)), state: store.keepHistory, obj: "keepHistory"))
@@ -408,6 +425,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let histItem = item("Recent (click to copy)", nil); histItem.submenu = hist
         menu.addItem(histItem)
+        if let heard = store.history.first?.heard {
+            menu.addItem(item("Copy last transcript with the words Voice Lock removed", #selector(copyHistory(_:)), obj: heard))
+        }
         menu.addItem(item("Paste last transcript   ⌃⌘V", #selector(pasteLast), key: ""))
         menu.addItem(.separator())
         menu.addItem(item("Setup & permissions…", #selector(showWelcome)))
@@ -492,6 +512,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func clearHistory() { store.clearHistory() }
+    @objc private func forgetVoice() { store.forgetVoice(); hud.flash("Your voice profile was deleted") }
 
     @objc private func setAPIKey() {
         NSApp.activate(ignoringOtherApps: true)
@@ -522,6 +543,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 }
 
+/// The voice map of a 16 kHz recording (tests and --learn-voice).
+func voiceMap(ofFile path: String) -> VoiceMap? {
+    guard let f = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
+          let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length)),
+          (try? f.read(into: b)) != nil, let ch = b.floatChannelData else { return nil }
+    let map = VoiceMap(sampleRate: f.processingFormat.sampleRate)
+    map.push(Array(UnsafeBufferPointer(start: ch[0], count: Int(b.frameLength))))
+    return map
+}
+
+/// SPEAK_VOICE_FROM=a.wav:b.wav learns a voice from files, for testing Voice Lock.
+func studyProfile() -> VoiceProfile? {
+    guard let list = ProcessInfo.processInfo.environment["SPEAK_VOICE_FROM"] else { return nil }
+    var p = VoiceProfile()
+    for path in list.split(separator: ":") { if let map = voiceMap(ofFile: String(path)) { p.learn(map) } }
+    return p
+}
+
 /// Headless self-test / benchmark: `Speak --transcribe file.wav [--realtime] [--no-live]`
 /// runs the exact dictation pipeline on a file, fed in 20 ms chunks like the mic,
 /// and reports where the time goes after the audio ends.
@@ -535,7 +574,8 @@ func runHeadless(_ path: String, realtime: Bool, live: Bool) async {
     let tPrep = CACurrentMediaTime()
     let dict = Store.shared.dictionary()
     let contextText = ProcessInfo.processInfo.environment["SPEAK_CONTEXT"] ?? ""
-    guard engine.isReady, let session = engine.makeSession(vocabulary: dict.biasing, context: { ContextHarvester.terms(from: contextText) }) else {
+    let lockOn = ProcessInfo.processInfo.environment["SPEAK_VOICE_LOCK"] != nil
+    guard engine.isReady, let session = engine.makeSession(vocabulary: dict.biasing, context: { ContextHarvester.terms(from: contextText) }, voiceLock: lockOn, profile: lockOn ? studyProfile() : nil) else {
         print("engine not ready: \(engine.state)"); exit(1)
     }
     var cfg = Pipeline.Config()
@@ -571,6 +611,7 @@ func runHeadless(_ path: String, realtime: Bool, live: Bool) async {
         let tDone = CACurrentMediaTime()
         print("engine: \(engine.engineName) locale=\(engine.locale.identifier) ai=\(ai) live-grammar=\(live)")
         print("bias terms: \(session.biasTerms.prefix(12))")
+        if lockOn { print("VOICE LOCK: \(session.voiceLockNote)\(session.voiceLockDropped.isEmpty ? "" : " | removed: " + session.voiceLockDropped.joined())") }
         print("RAW:    \(raw)")
         print("OUTPUT: \(result.text)\(result.pressReturn ? "  [+Return]" : "")")
         print(String(format: "prepare %d ms | after end of audio: finalize %d ms + pipeline %d ms = %d ms | live passes %d, reused %d of %d words",
@@ -594,7 +635,7 @@ func runMicTest(seconds: Double) async {
     var buffers = 0
     let wavURL = Log.url.deletingLastPathComponent().appendingPathComponent("Speak-mictest.wav")
     var file = try? AVAudioFile(forWriting: wavURL, settings: s.format.settings, commonFormat: s.format.commonFormat, interleaved: s.format.isInterleaved)
-    s.onPartial = { Log.write("mic-test partial: \($0.debugDescription)") }
+    s.onPartial = { Log.write("mic-test partial: \(Log.redact($0))") }
     var first: CFTimeInterval = 0
     if CommandLine.arguments.contains("--preload") { try? audio.preload(target: s.format); usleep(300_000) }
     let tOpen = CACurrentMediaTime()
@@ -617,7 +658,7 @@ func runMicTest(seconds: Double) async {
     Log.write("mic-test: mic open \(Int((tStarted - tOpen) * 1000)) ms, first audio \(Int((first - tOpen) * 1000)) ms after open call")
     Log.flush()
     Log.write("mic-test: fed \(buffers) buffers, \(frames) frames (\(Double(frames) / s.format.sampleRate)s)")
-    Log.write("mic-test RAW: \(raw.debugDescription)")
+    Log.write("mic-test RAW: \(Log.redact(raw))")
     Log.flush()
     exit(0)
 }
@@ -704,6 +745,20 @@ if let i = CommandLine.arguments.firstIndex(of: "--edit"), i + 2 < CommandLine.a
         exit(0)
     }
     dispatchMain()
+}
+
+/// `--learn-voice a.wav b.wav`: teaches Voice Lock from 16 kHz recordings made on the current mic.
+/// `--storage-check`: reports what is stored, without printing any of it.
+if CommandLine.arguments.contains("--learn-voice") || CommandLine.arguments.contains("--storage-check") {
+    let mic = Microphone.currentID
+    if let i = CommandLine.arguments.firstIndex(of: "--learn-voice") {
+        for path in CommandLine.arguments.dropFirst(i + 1) { if let map = voiceMap(ofFile: path) { Store.shared.learnVoice(map, mic: mic) } }
+        Store.shared.flush()
+    } else { print("history: \(Store.shared.history.count) entries") }
+    let v = Store.shared.voice(mic: mic)
+    print(String(format: "voice on this mic: %.1f s learned, active=%@", v?.seconds ?? 0, "\(v?.isMature == true)"))
+    Log.flush()
+    exit(0)
 }
 
 if CommandLine.arguments.contains("--cmdv-keycode") {

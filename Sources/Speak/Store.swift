@@ -1,20 +1,24 @@
 import Foundation
 import SpeakCore
 
-/// Settings in UserDefaults; history + dictionary as small JSON files in
-/// ~/Library/Application Support/Speak. Audio is never written to disk.
+/// Settings in UserDefaults; dictionary as a JSON file you can edit, history and voice
+/// profiles encrypted (see Vault), all in ~/Library/Application Support/Speak.
+/// Dictated audio is never written to disk.
 final class Store {
     static let shared = Store()
 
     let dir: URL = {
-        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let d = ProcessInfo.processInfo.environment["SPEAK_DATA_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }   // tests
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Speak", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }()
 
     var dictionaryURL: URL { dir.appendingPathComponent("dictionary.json") }
-    var historyURL: URL { dir.appendingPathComponent("history.json") }
+    var historyURL: URL { dir.appendingPathComponent("history.sealed") }
+    private var plainHistoryURL: URL { dir.appendingPathComponent("history.json") }   // before 3.0
+    private var voiceURL: URL { dir.appendingPathComponent("voice.sealed") }
 
     // MARK: settings
     private let d = UserDefaults.standard
@@ -42,6 +46,9 @@ final class Store {
     var speculative: Bool { bool("speculative", default: true) }
     /// Off by default: no period at the end of a dictation (sentence breaks inside it stay).
     var finalPeriod: Bool { bool("finalPeriod", default: false) }
+
+    /// Speak 3: only your voice gets typed. Does nothing until it has learned your voice.
+    var voiceLock: Bool { bool("voiceLock", default: true) }
 
     // MARK: stats (words dictated, speaking time)
     func recordStats(words: Int, seconds: Double) {
@@ -146,9 +153,20 @@ final class Store {
         let raw: String
         let latencyMs: Int
         let app: String?
+        /// What was heard before Voice Lock removed another voice (nil: nothing removed).
+        var heard: String? = nil
     }
     private(set) lazy var history: [Entry] = {
-        (try? Data(contentsOf: historyURL)).flatMap { try? JSONDecoder().decode([Entry].self, from: $0) } ?? []
+        var all = Vault.read(historyURL).flatMap { try? JSONDecoder().decode([Entry].self, from: $0) } ?? []
+        // Before 3.0 history was plain text. Encrypt it, check it reads back, then destroy the original.
+        if let data = try? Data(contentsOf: plainHistoryURL), let old = try? JSONDecoder().decode([Entry].self, from: data) {
+            all = Array((all + old).sorted { $0.date > $1.date }.prefix(200))
+            if let enc = try? JSONEncoder().encode(all), Vault.write(enc, to: historyURL), Vault.read(historyURL) == enc {
+                Vault.shred(plainHistoryURL)
+                Log.write("history: \(old.count) entries encrypted, plain-text file removed")
+            }
+        }
+        return all
     }()
 
     func add(_ e: Entry) {
@@ -157,13 +175,38 @@ final class Store {
         if history.count > 200 { history.removeLast(history.count - 200) }
         let snapshot = history
         let url = historyURL
-        DispatchQueue.global(qos: .utility).async {
-            try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+        Self.disk.async {
+            if let data = try? JSONEncoder().encode(snapshot) { Vault.write(data, to: url) }
         }
     }
 
     func clearHistory() {
         history.removeAll()
-        try? FileManager.default.removeItem(at: historyURL)
+        let urls = [historyURL, plainHistoryURL]
+        Self.disk.async { urls.forEach(Vault.shred) }
     }
+    /// One at a time, in order: a save can't land after the "clear" that followed it.
+    private static let disk = DispatchQueue(label: "speak.store", qos: .utility)
+
+    // MARK: your voice (one profile per microphone; each mic colors a voice differently)
+    private lazy var voices: [String: VoiceProfile] = {
+        Vault.read(voiceURL).flatMap { try? JSONDecoder().decode([String: VoiceProfile].self, from: $0) } ?? [:]
+    }()
+    func voice(mic: String) -> VoiceProfile? { voices[mic] }
+
+    func learnVoice(_ map: VoiceMap, mic: String) {
+        var p = voices[mic] ?? VoiceProfile()
+        let before = p
+        p.learn(map)
+        guard p != before else { return }
+        voices[mic] = p
+        let url = voiceURL, snapshot = voices
+        Self.disk.async { if let d = try? JSONEncoder().encode(snapshot) { Vault.write(d, to: url) } }
+    }
+    func forgetVoice() {
+        voices = [:]
+        let url = voiceURL
+        Self.disk.async { Vault.shred(url) }
+    }
+    func flush() { Self.disk.sync {} }
 }
