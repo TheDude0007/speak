@@ -64,7 +64,8 @@ final class SmartGrammar: @unchecked Sendable {
     }
 
     /// Corrected text (unchanged if nothing needed fixing), or nil if unavailable / timed out / rejected.
-    func correct(_ text: String, strict: Bool = false) async -> String? {
+    /// `names` (your vocabulary) can't be altered, and neither can negations, numbers, days: see MeaningLock.
+    func correct(_ text: String, strict: Bool = false, names: [String] = []) async -> String? {
         guard isAvailable else { return nil }
         guard !text.isEmpty else { return text }
         // Per paragraph: preserves line breaks exactly and keeps prompts short.
@@ -72,14 +73,14 @@ final class SmartGrammar: @unchecked Sendable {
         for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard trimmed.split(separator: " ").count >= 3 else { out.append(line); continue }
-            guard let fixed = await correctLine(trimmed, strict: strict) else { return nil }
+            guard let fixed = await correctLine(trimmed, strict: strict, names: names) else { return nil }
             out.append(fixed)
         }
         defer { DispatchQueue.global(qos: .utility).async { self.prewarm() } }
         return out.joined(separator: "\n")
     }
 
-    private func correctLine(_ line: String, strict: Bool) async -> String? {
+    private func correctLine(_ line: String, strict: Bool, names: [String]) async -> String? {
         let session = takeSession()
         let prompt = "<dictation>\n\(line)\n</dictation>"
         let cap = line.count / 2 + 48   // tokens; output is the same words, punctuated
@@ -89,7 +90,15 @@ final class SmartGrammar: @unchecked Sendable {
         var fixed = GrammarGuard.unwrap(raw)
         // One spoken paragraph stays one paragraph (the model likes to add list breaks).
         if fixed.contains("\n") { fixed = fixed.replacingOccurrences(of: "\\s*\n+\\s*", with: " ", options: .regularExpression) }
-        return (strict ? GrammarGuard.strict(original: line, corrected: fixed) : GrammarGuard.accept(original: line, corrected: fixed)) ? fixed : nil
+        guard strict ? GrammarGuard.strict(original: line, corrected: fixed) : GrammarGuard.accept(original: line, corrected: fixed) else {
+            // Too many words changed. The punctuation is usually still right, so keep only that.
+            guard let mine = MeaningLock.punctuationOnly(original: line, corrected: fixed) else { return nil }
+            Log.write("grammar: changed too many words; kept its punctuation only")
+            return mine
+        }
+        guard let safe = MeaningLock.protect(original: line, corrected: fixed, names: names) else { Log.write("meaning lock: rejected a correction"); return nil }
+        if !safe.changes.isEmpty { Log.write("meaning lock: put \(safe.changes.count) changed word(s) back") }
+        return safe.text
     }
 
     /// Edit Mode: apply a spoken instruction to selected text, on-device.

@@ -1,6 +1,8 @@
 import AVFoundation
 import Accelerate
+#if canImport(SpeakCore)
 import SpeakCore
+#endif
 import Speech
 
 /// On-device transcription via macOS 26 SpeechAnalyzer.

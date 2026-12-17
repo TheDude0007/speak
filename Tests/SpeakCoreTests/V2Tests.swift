@@ -93,6 +93,9 @@ final class V2Tests: XCTestCase {
     }
 
     func testStrictGuard() {
+        XCTAssertFalse(GrammarGuard.sameWords(original: "quick update on the release the", corrected: "Quick update on the release date."))
+        XCTAssertTrue(GrammarGuard.sameWords(original: "he don't need it today", corrected: "He doesn't need it today."))
+        XCTAssertFalse(GrammarGuard.sameWords(original: "send the stems to the label", corrected: "Send the stems to the label tomorrow."))
         XCTAssertTrue(GrammarGuard.strict(original: "the vocal still needs some work and i think", corrected: "The vocal still needs some work, and I think"))
         XCTAssertFalse(GrammarGuard.strict(original: "the new track and send", corrected: "the new song track and send"))
         XCTAssertFalse(GrammarGuard.strict(original: "needs some work and i think", corrected: "needs some work. It needs some work. And I think"))

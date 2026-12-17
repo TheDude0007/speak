@@ -130,6 +130,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var cfg = Pipeline.Config()
         cfg.cleaner = store.cleanerOptions()
         cfg.snippets = dict.snippets
+        cfg.names = dict.biasing
         cfg.style = store.appStyles ? WritingStyle.resolve(bundleID: front?.bundleIdentifier, overrides: dict.styles) : .standard
         cfg.voiceCommands = store.voiceCommands
         cfg.backtrack = store.backtrack
@@ -581,6 +582,7 @@ func runHeadless(_ path: String, realtime: Bool, live: Bool) async {
     var cfg = Pipeline.Config()
     cfg.cleaner = Store.shared.cleanerOptions()
     cfg.snippets = dict.snippets
+    cfg.names = dict.biasing
     cfg.grammar = ai
     cfg.engineNeedsPeriod = engine.aiPunctuation
     if let st = ProcessInfo.processInfo.environment["SPEAK_STYLE"], let w = WritingStyle(rawValue: st) { cfg.style = w }
@@ -742,6 +744,20 @@ if let i = CommandLine.arguments.firstIndex(of: "--edit"), i + 2 < CommandLine.a
         let t = CACurrentMediaTime()
         let out = await SmartGrammar.shared.edit(selection: sel, instruction: ins, customInstructions: nil)
         print("[\(Int((CACurrentMediaTime() - t) * 1000)) ms] \(out ?? "(failed)")")
+        exit(0)
+    }
+    dispatchMain()
+}
+
+/// `--fix-lines file.txt`: runs the text cleanup on each line, for checking what it changes.
+if let i = CommandLine.arguments.firstIndex(of: "--fix-lines"), i + 1 < CommandLine.arguments.count {
+    let lines = ((try? String(contentsOfFile: CommandLine.arguments[i + 1], encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    Task { @MainActor in
+        for line in lines {
+            let t0 = CACurrentMediaTime()
+            let out = await SmartGrammar.shared.correct(line, names: Store.shared.dictionary().biasing)
+            print("IN:  \(line)\nOUT: \(out ?? "(kept as is)")  [\(Int((CACurrentMediaTime() - t0) * 1000)) ms]")
+        }
         exit(0)
     }
     dispatchMain()

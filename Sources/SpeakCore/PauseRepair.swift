@@ -150,6 +150,24 @@ public enum GrammarGuard {
         "were", "be", "that", "s",
     ]
 
+    /// Like `strict`, but a content word may also change its form ("don't" -> "doesn't",
+    /// "need" -> "needs"). Nothing may be invented: a model asked to punctuate the
+    /// unfinished "update on the release the" likes to answer "…the release date."
+    public static func sameWords(original: String, corrected: String) -> Bool {
+        let o = tokens(original), c = tokens(corrected)
+        guard !o.isEmpty, !c.isEmpty else { return o.isEmpty && c.isEmpty }
+        let (missing, added) = align(o, c)
+        var lost = missing.filter { !functionWords.contains($0) }
+        let new = added.filter { !functionWords.contains($0) }
+        let small = missing.count + added.count - lost.count - new.count
+        guard lost.count == new.count, new.count <= max(1, o.count / 10), small <= max(2, o.count / 12) else { return false }
+        for w in new {
+            guard let i = lost.firstIndex(where: { $0.prefix(2) == w.prefix(2) && abs($0.count - w.count) <= 3 }) else { return false }
+            lost.remove(at: i)
+        }
+        return true
+    }
+
     /// Order-aware and much tighter: for punctuating pieces of a transcript. Every
     /// content word must survive unchanged and in order; only small function words
     /// ("go to the studio [and] record") may be added or dropped, at most one per 12.

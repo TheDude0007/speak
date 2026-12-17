@@ -16,6 +16,7 @@ final class Pipeline {
         var snippets: [String: String] = [:]
         var style: WritingStyle = .standard
         var identifiers: [String] = []
+        var names: [String] = []     // your vocabulary: no cleanup step may alter these
         var voiceCommands = true
         var backtrack = true
         var grammar = false          // on-device Apple Intelligence pass
@@ -66,7 +67,8 @@ final class Pipeline {
         Task { [weak self] in
             let out = await task.value
             guard let self else { return }
-            if let out { self.specs.append((input, out)) }
+            // Later passes build on this one, so a single invented word would spoil them all.
+            if let out, self.faithful(out, to: input) { self.specs.append((input, out)) }
             if self.inflight?.input == input { self.inflight = nil }
         }
     }
@@ -90,7 +92,12 @@ final class Pipeline {
         let t0 = Date()
         var polished = false
         if config.claude {
-            if let p = try? await Polisher.polish(text, appName: config.appName) { text = p; polished = true; out.source = "claude" }
+            if let p = try? await Polisher.polish(text, appName: config.appName) {
+                let changed = MeaningLock.changes(original: text, corrected: p, names: config.names)
+                if changed.isEmpty || MeaningLock.changes(original: text, corrected: Self.withoutListNumbers(p), names: config.names).isEmpty {
+                    text = p; polished = true; out.source = "claude"
+                } else { Log.write("meaning lock: polish changed \(changed.count) fact(s); using the on-device result") }
+            }
         }
         if !polished, config.grammar {
             if let r = await grammar(text) { text = r.text; out.speculatedWords = r.reused; out.source = "on-device AI" }
@@ -108,31 +115,41 @@ final class Pipeline {
         return out
     }
 
+    /// "1. Milk" on its own line is formatting, not a number you said.
+    private static func withoutListNumbers(_ s: String) -> String {
+        s.replacingOccurrences(of: "(?m)^\\s*\\d+[.)]\\s+", with: "", options: .regularExpression)
+    }
+
     private func grammar(_ text: String) async -> (text: String, reused: Int)? {
-        guard !text.contains("\n") else { return await SmartGrammar.shared.correct(text).map { ($0, 0) } }
+        guard !text.contains("\n") else { return await SmartGrammar.shared.correct(text, names: config.names).map { ($0, 0) } }
         // A pass that is about to finish is worth waiting for only if nothing else is usable.
         if specs.isEmpty, let f = inflight, Splice.tail(of: text, after: f.input) != nil { _ = await f.task.value }
         guard let r = await splice(text) else { return nil }
         // The stitched result must still be the speaker's words, in order.
-        if r.reused > 0, !GrammarGuard.strict(original: text, corrected: r.text) {
+        if r.reused > 0, !faithful(r.text, to: text) {
             Log.write("live grammar: stitched result drifted; full pass instead")
-            return await SmartGrammar.shared.correct(text).map { ($0, 0) }
+            return await SmartGrammar.shared.correct(text, names: config.names).map { ($0, 0) }
         }
         return r
+    }
+
+    private func faithful(_ out: String, to text: String) -> Bool {
+        GrammarGuard.sameWords(original: text, corrected: out) && MeaningLock.changes(original: text, corrected: out, names: config.names).isEmpty
     }
 
     /// Correct `text`, reusing the longest finished speculation whose input is a word-prefix of it.
     private func splice(_ text: String) async -> (text: String, reused: Int)? {
         var best: (input: String, output: String, tail: String)?
         for s in specs { if let t = Splice.tail(of: text, after: s.input), best == nil || s.input.count > best!.input.count { best = (s.input, s.output, t) } }
-        guard let best else { return await SmartGrammar.shared.correct(text).map { ($0, 0) } }
+        guard let best else { return await SmartGrammar.shared.correct(text, names: config.names).map { ($0, 0) } }
         let reused = Splice.wordCount(best.input)
         if best.tail.isEmpty { return (best.output, reused) }
         var (head, last) = Splice.splitLastSentence(best.output)
         // The speculative pass closed a sentence the speaker hadn't finished.
         while last.hasSuffix(".") { last.removeLast() }
+        if let mark = last.last, "?!".contains(mark), best.input.last != mark { last.removeLast() }
         let merged = last.isEmpty ? best.tail : last + " " + best.tail
-        let fixed = await SmartGrammar.shared.correct(merged, strict: true) ?? merged
+        let fixed = await SmartGrammar.shared.correct(merged, strict: true, names: config.names) ?? merged
         return (head.isEmpty ? fixed : head + " " + fixed, reused - Splice.wordCount(last))
     }
 }
