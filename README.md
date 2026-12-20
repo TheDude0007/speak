@@ -1,12 +1,25 @@
-# Speak 2
+# Speak 3
 
 **[speak-dictation.vercel.app](https://speak-dictation.vercel.app)** · **[Download for Mac](https://github.com/TheDude0007/speak/releases/latest/download/Speak-mac.zip)** · dictation free forever · on-device
 
 Push-to-talk dictation for macOS 26. Hold a key, talk, let go: text appears at your cursor in any app.
-Fully on-device. 1.6 MB. No account, no network, no telemetry.
+Fully on-device. 2.3 MB. No account, no network, no telemetry.
 
-Speak 2 takes the best ideas from **Aqua Voice** (0.22.38) and **Wispr Flow** and does them on-device, natively,
-with every speed claim measured (numbers below; method in `docs/v2-research.md`).
+## New in Speak 3
+
+- **Voice Lock**: learns your voice on this Mac (per microphone) and leaves out words from other voices: a video, the TV, someone nearby.
+- **Meaning Lock**: grammar cleanup may fix punctuation and wording, but never changes a negation, number, date or name. If it tries, your words are put back.
+- **Raw Swap** (⌃⌘Z): flips the last dictation between cleaned up and exactly what was heard, in place.
+- **Typing without the clipboard**: single lines are typed as key events; each insert is checked where the field can be read, and a route that didn't land in an app is skipped there from then on.
+- **Never loses a word**: if the text can't land (no text box, focus moved), it's held and ⌃⌘V types it. If you switch apps mid-dictation, it goes back to the field you started in.
+- **Password fields**: Speak won't listen in one, and stops and discards the audio if one takes focus.
+- **Garbage guard**: unclear speech, or mostly another voice, is shown instead of typed.
+- **Spell to teach**: "Garchar, spelled G A R C H A R" types and learns the word. Phrase learning from your fixes, and a never-learn list (menu → *Words Speak learned*).
+- **Code projects**: identifiers and file names come from the project on disk ("index dot ts" → `index.ts`); in Claude Code, Codex, Gemini CLI and other terminal agents, files are tagged (`@src/index.ts`).
+- **Hands-free safety**: after 2 minutes with no new words it warns, then stops.
+- **Private by default**: history and voice profiles are encrypted (AES-256-GCM, key in the Keychain), the log holds no transcripts, card and ID numbers are masked in history, and the pop-up never appears in screenshots or screen sharing.
+
+How it compares with Wispr Flow: `docs/v3-wispr-teardown.md` and [speak-dictation.vercel.app/vs-wispr-flow](https://speak-dictation.vercel.app/vs-wispr-flow).
 
 ## Use
 
