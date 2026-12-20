@@ -1,16 +1,31 @@
 import AppKit
 import ApplicationServices
 import Carbon
+#if canImport(SpeakCore)
+import SpeakCore
+#endif
 
 /// Puts text at the caret of whatever app is focused.
 ///
 /// 1. Native AppKit text fields: direct Accessibility insert (no clipboard touched,
 ///    undo works), verified by character count.
-/// 2. Everything else (Chromium, Electron, terminals, or if AX didn't take):
+/// 2. Single lines elsewhere: typed as Unicode key events, also without the clipboard.
+/// 3. Everything else (line breaks, very long text, or where typing didn't land):
 ///    paste via a *transient* pasteboard item that clipboard managers skip, then
 ///    restore the user's original clipboard.
+/// Each route is checked afterwards where the field can be read; a route that didn't
+/// land in an app is skipped there from then on.
 enum Inserter {
-    enum Method: String { case accessibility = "AX", paste = "paste" }
+    enum Method: String { case accessibility = "AX", typing = "typed", paste = "paste", refused = "refused" }
+
+    /// Text that couldn't be typed (no text box, or it didn't land): ⌃⌘V types it.
+    static var onMissed: ((String) -> Void)?
+    static var typingEnabled = true
+    static var routes: RouteMemory = {
+        (UserDefaults.standard.data(forKey: "routeMemory")).flatMap { try? JSONDecoder().decode(RouteMemory.self, from: $0) } ?? RouteMemory()
+    }() {
+        didSet { if let d = try? JSONEncoder().encode(routes) { UserDefaults.standard.set(d, forKey: "routeMemory") } }
+    }
 
     private static let noAXBundles: Set<String> = [
         "com.google.Chrome", "com.google.Chrome.canary", "com.brave.Browser", "com.microsoft.edgemac",
@@ -86,19 +101,81 @@ enum Inserter {
         return !electron
     }
 
+    /// Password fields: nothing is ever typed into one.
+    static func isSecure(_ el: AXUIElement?) -> Bool {
+        guard let el else { return false }
+        return string(el, kAXSubroleAttribute) == (kAXSecureTextFieldSubrole as String)
+            || string(el, kAXRoleAttribute) == "AXSecureTextField"
+    }
+    static func focusIsSecure() -> Bool { isTrusted && isSecure(focusedElement()) }
+
     @discardableResult
     static func insert(_ text: String) -> Method {
         let el = isTrusted ? focusedElement() : nil
-        let loc = el.flatMap(selectedRange)?.location
-        let method: Method
-        if isTrusted, axEligible(), insertViaAX(text) { method = .accessibility } else { paste(text); method = .paste }
+        if isSecure(el) { return .refused }
+        let sel = el.flatMap(selectedRange)
+        let loc = sel?.location
+        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let before = el.flatMap(charCount)
+        let plan = TypingPlan.routes(text: text, axEligible: isTrusted && axEligible(), failed: routes.failures(for: bundle), typingEnabled: typingEnabled && isTrusted)
+        var method = Method.paste
+        for route in plan {
+            switch route {
+            case .accessibility:
+                if insertViaAX(text) { method = .accessibility } else { routes.record(.accessibility, landed: false, bundleID: bundle); continue }
+            case .typing:
+                type(text); method = .typing
+            case .paste:
+                paste(text, verify: el.map { (el: $0, before: before, replaced: sel?.length ?? 0) }); method = .paste
+            }
+            break
+        }
+        if method == .typing, let el {
+            // Typing is checked twice: some apps take a moment. Still nothing there -> paste instead.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                let r = check(text, el: el, before: before, replaced: sel?.length ?? 0)
+                if r == .landed { routes.record(.typing, landed: true, bundleID: bundle); return }
+                guard r == .missed else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    guard check(text, el: el, before: before, replaced: sel?.length ?? 0) == .missed else { return }
+                    routes.record(.typing, landed: false, bundleID: bundle)
+                    Log.write("insert: typing didn't land in \(bundle ?? "?"); pasting, and pasting there from now on")
+                    paste(text, verify: (el: el, before: before, replaced: sel?.length ?? 0))
+                }
+            }
+        }
         if let el, let loc { lastInsertion = Insertion(element: el, location: loc, text: text, at: Date()) }
         else {
             // Caret unknown beforehand: find the text just before the caret once it has landed.
             lastInsertion = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + (method == .paste ? 0.3 : 0.02)) { locateAfterInsert(text) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (method == .accessibility ? 0.02 : 0.3)) { locateAfterInsert(text) }
         }
         return method
+    }
+
+    private static func check(_ text: String, el: AXUIElement, before: Int?, replaced: Int) -> LandingCheck.Result {
+        let after = charCount(el)
+        var tail: String?
+        if let r = selectedRange(el) {
+            let n = min(r.location, (text as NSString).length + 4)
+            tail = string(in: el, location: r.location - n, length: n)
+        }
+        return LandingCheck.judge(text: text, before: before, after: after, replacedLength: replaced, tail: tail)
+    }
+
+    /// Types `text` as Unicode key events: nothing touches the clipboard.
+    private static func type(_ text: String) {
+        let src = CGEventSource(stateID: .privateState)
+        for chunk in TypingPlan.chunks(text) {
+            let units = Array(chunk.utf16)
+            for down in [true, false] {
+                guard let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down) else { continue }
+                e.flags = []
+                units.withUnsafeBufferPointer { e.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress) }
+                e.post(tap: .cghidEventTap)
+            }
+            usleep(800)   // lets slower apps (Electron, terminals) keep the order
+        }
     }
 
     // MARK: - Speak 2: focus snapshot, context, learning
@@ -242,7 +319,7 @@ enum Inserter {
 
     // MARK: paste
 
-    private static func paste(_ text: String) {
+    private static func paste(_ text: String, verify: (el: AXUIElement, before: Int?, replaced: Int)? = nil) {
         let pb = NSPasteboard.general
         // Snapshot existing clipboard (all representations).
         let saved: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
@@ -263,6 +340,11 @@ enum Inserter {
         sendCmdV()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            // Did it land? Only where the field can be read; otherwise assume it did.
+            if let v = verify, check(text, el: v.el, before: v.before, replaced: v.replaced) == .missed {
+                Log.write("insert: paste didn't land; holding the text for ⌃⌘V")
+                onMissed?(text)
+            }
             guard pb.changeCount == ourChange else { return } // user copied something meanwhile
             pb.clearContents()
             guard !saved.isEmpty else { return }

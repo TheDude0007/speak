@@ -41,13 +41,13 @@ final class SpeechEngine {
             return SpeechTranscriber(locale: locale,
                                      transcriptionOptions: [],
                                      reportingOptions: reporting,
-                                     attributeOptions: [.audioTimeRange])
+                                     attributeOptions: [.audioTimeRange, .transcriptionConfidence])
         }
         return DictationTranscriber(locale: locale,
                                     contentHints: [],
                                     transcriptionOptions: [.punctuation],
                                     reportingOptions: [.volatileResults, .frequentFinalization],
-                                    attributeOptions: [.audioTimeRange])
+                                    attributeOptions: [.audioTimeRange, .transcriptionConfidence])
     }
 
     static let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .processLifetime)
@@ -127,6 +127,9 @@ final class DictationSession {
     private(set) var voiceLockNote = "off"
     /// Exactly what was recognized, before Voice Lock removed anything.
     private(set) var unfiltered = ""
+    /// Recognizer confidence over the final words, weighted by length (nil: not reported).
+    private var confSum = 0.0, confChars = 0
+    var confidence: Double? { lock.withLock { confChars > 0 ? confSum / Double(confChars) : nil } }
     private let profile: VoiceProfile?
 
     init(module: any SpeechModule, format: AVAudioFormat, vocabulary: [String], context: (@Sendable () async -> [String])? = nil, voiceLock: Bool = false, profile: VoiceProfile? = nil) {
@@ -190,6 +193,13 @@ final class DictationSession {
     private func ingest(_ attributed: AttributedString, isFinal: Bool) {
         let text = String(attributed.characters)
         lock.lock()
+        if isFinal {
+            for run in attributed.runs {
+                guard let c = run.transcriptionConfidence else { continue }
+                let n = attributed[run.range].characters.filter { $0.isLetter || $0.isNumber }.count
+                confSum += c * Double(n); confChars += n
+            }
+        }
         if isFinal, voiceMap != nil {
             var any = false
             for run in attributed.runs {

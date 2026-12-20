@@ -56,6 +56,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !Inserter.isTrusted { pollForTrust() }
         hud.model.showText = store.liveText
+        Inserter.typingEnabled = store.typeWithoutClipboard
+        Inserter.onMissed = { [weak self] text in self?.hold(text, "Couldn't type that here") }
         // ⌃⌘V: paste the last dictation again (same default as Aqua).
         if let hk = GlobalHotKey(keyCode: 9, modifiers: UInt32(cmdKey | controlKey), handler: { [weak self] in self?.pasteLastNow() }) {
             hotkeys.append(hk)
@@ -101,7 +103,72 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if machine.state == .handsFree, session != nil, hud.model.mode == .listening {
             hud.model.mode = .handsFree
+            startIdleWatch()
         }
+    }
+
+    /// Hands-free left on by mistake: after 2 minutes without new words, a warning; 30 s later it stops.
+    private func startIdleWatch() {
+        idle = IdleWatch(start: CACurrentMediaTime())
+        idleTimer?.invalidate()
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.session != nil, self.machine.state == .handsFree, var w = self.idle else { self?.stopIdleWatch(); return }
+                let a = w.tick(at: CACurrentMediaTime())
+                self.idle = w
+                switch a {
+                case .none: break
+                case .warn:
+                    Log.write("hands-free: no new words for 2 min, warning")
+                    if self.store.sounds { self.play("Tink") }
+                    self.hud.model.text = "Still listening? No new words for 2 minutes. Tap fn to finish, or I'll stop in 30 s."
+                case .stop:
+                    Log.write("hands-free: stopped after no new words")
+                    self.machine.reset()
+                    self.commitDictation()
+                }
+            }
+        }
+    }
+    private func stopIdleWatch() { idleTimer?.invalidate(); idleTimer = nil; idle = nil }
+
+    private static func windowTitle(_ el: AXUIElement?) -> String? {
+        guard let el else { return nil }
+        var win: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &win) == .success, let win,
+              CFGetTypeID(win) == AXUIElementGetTypeID() else { return nil }
+        var t: CFTypeRef?
+        AXUIElementCopyAttributeValue(win as! AXUIElement, kAXTitleAttribute as CFString, &t)
+        return t as? String
+    }
+
+    private static func document(_ el: AXUIElement?) -> URL? {
+        guard let el else { return nil }
+        var win: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &win) == .success, let win,
+              CFGetTypeID(win) == AXUIElementGetTypeID() else { return nil }
+        var d: CFTypeRef?
+        AXUIElementCopyAttributeValue(win as! AXUIElement, kAXDocumentAttribute as CFString, &d)
+        guard let s = d as? String, let u = URL(string: s), u.isFileURL else { return nil }
+        return u
+    }
+
+    /// Focus moved to another app while you talked: go back to the field you started in.
+    private func returnToOrigin() async -> Bool {
+        guard store.typeWhereStarted, let o = origin, let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != o.pid else { return true }
+        guard let app = NSRunningApplication(processIdentifier: o.pid), !app.isTerminated else { return false }
+        app.activate()
+        if let el = o.el { AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue) }
+        for _ in 0..<25 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == o.pid {
+                guard let el = o.el else { return true }
+                if let f = Inserter.focusedElement(), CFEqual(f, el) { return true }
+            }
+        }
+        // The app is in front but its field didn't take focus again: only fine without a known field.
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == o.pid && o.el == nil
     }
 
     // MARK: dictation
@@ -114,17 +181,49 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var learnWork: [DispatchWorkItem] = []
     private var swap: RawSwap?
     private var voiceWork: DispatchWorkItem?
+    /// Words that weren't typed (unclear, no text box, focus lost): ⌃⌘V types them.
+    private var held: String?
+    private var lastTyped: String?
+    /// The field you started talking into, so the words go there even if focus moves.
+    private var origin: (el: AXUIElement?, pid: pid_t)?
+    private var secureTimer: Timer?
+    private var idle: IdleWatch?
+    private var idleTimer: Timer?
+    private var lastPartial = ""
+    private var project: Projects.Found?
+
+    private func hold(_ text: String, _ why: String) {
+        held = text
+        let preview = text.count > 60 ? String(text.prefix(60)) + "…" : text
+        hud.flash("\(why): “\(preview)” · ⌃⌘V types it", seconds: 3.5)
+        Log.write("held for ⌃⌘V (\(why)), \(text.count) chars")
+    }
 
     private func beginDictation() {
         guard session == nil else { return }
         keyDownAt = CACurrentMediaTime()
+        let focused = Inserter.isTrusted ? Inserter.focusedElement() : nil
+        if Inserter.isSecure(focused) {
+            machine.reset()
+            hud.flash("Password field: Speak doesn't listen here", seconds: 2)
+            Log.write("begin: refused, password field")
+            return
+        }
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        origin = frontApp.map { (focused, $0.processIdentifier) }
         learnFromLastInsertion()   // you may have fixed the last dictation by hand
         let dict = store.dictionary()
         let wantContext = store.contextAware
         let snap = Task.detached(priority: .userInitiated) { Inserter.snapshot(wantContext: wantContext) }
         snapTask = snap
         editTarget = nil
-        let ctx: (@Sendable () async -> [String])? = wantContext ? { @Sendable () async -> [String] in let v = await snap.value; return ContextHarvester.terms(from: v.context) } : nil
+        // The code project behind an editor or a coding agent's terminal (indexed in the background).
+        project = nil
+        if wantContext, store.appStyles, WritingStyle.resolve(bundleID: frontApp?.bundleIdentifier, overrides: dict.styles) == .code {
+            project = Projects.shared.current(app: frontApp, windowTitle: Self.windowTitle(focused), document: Self.document(focused))
+        }
+        let projTerms = (project?.project).map { $0.fileStems(limit: 15) + $0.recognizerTerms(limit: 35) } ?? []
+        let ctx: (@Sendable () async -> [String])? = wantContext ? { @Sendable () async -> [String] in let v = await snap.value; return ContextHarvester.terms(from: v.context) + projTerms } : nil
         micID = store.voiceLock ? Microphone.currentID : ""
         guard let s = engine.makeSession(vocabulary: dict.biasing, context: ctx, voiceLock: store.voiceLock, profile: store.voice(mic: micID)) else {
             Log.write("begin: engine not ready (\(engineStatus))")
@@ -146,10 +245,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     cfg.finalPeriod = ProcessInfo.processInfo.environment["SPEAK_FINAL_PERIOD"] != nil
         cfg.finalPeriod = store.finalPeriod
         cfg.appName = front?.localizedName
+        if let pr = project {
+            cfg.agent = pr.agent
+            cfg.files = pr.project?.files ?? []
+            cfg.identifiers = pr.project?.identifiers ?? []
+        }
         let p = Pipeline(cfg)
         pipeline = p
         let speculate = store.speculative
+        lastPartial = ""
         s.onPartial = { [weak self] text in
+            if let self, text != self.lastPartial { self.lastPartial = text; self.idle?.heardWords(at: CACurrentMediaTime()) }
             self?.hud.pushText(text)
             if speculate { DispatchQueue.main.async { self?.pipeline?.live(text) } }
         }
@@ -167,7 +273,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         session = s
-        Log.write("begin: recording (engine=\(engine.engineName), style=\(cfg.style.rawValue), mic start \(Int((CACurrentMediaTime() - keyDownAt) * 1000)) ms)")
+        Log.write("begin: recording (engine=\(engine.engineName), style=\(cfg.style.rawValue)\(cfg.agent.map { ", agent=" + $0 } ?? "")\(cfg.files.isEmpty ? "" : ", project \(cfg.files.count) files"), mic start \(Int((CACurrentMediaTime() - keyDownAt) * 1000)) ms)")
+        // If a password field takes focus while you talk, stop at once and throw the audio away.
+        secureTimer?.invalidate()
+        secureTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.session != nil, Inserter.focusIsSecure() else { return }
+                Log.write("password field took focus: recording discarded")
+                self.machine.reset()
+                self.cancelDictation()
+                self.hud.flash("Password field: stopped, nothing kept", seconds: 2)
+            }
+        }
         setIcon(recording: true)
         hud.show(.listening)
         if store.sounds { play("Tink") }
@@ -188,6 +305,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func commitDictation() {
         guard let s = session, let p = pipeline else { return }
         session = nil; pipeline = nil
+        secureTimer?.invalidate(); secureTimer = nil
+        stopIdleWatch()
         let spoke = CACurrentMediaTime() - keyDownAt
         releaseMic()
         setIcon(recording: false)
@@ -216,13 +335,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 p.config.identifiers = ContextHarvester.terms(from: snap.context, limit: 300)
             }
             let out = await p.finish(raw: raw)
+            if !out.learned.isEmpty {
+                let new = store.learn(out.learned)
+                if !new.isEmpty { Log.write("learned \(new.count) spelled word(s)") }
+            }
             if out.text.isEmpty {
                 if out.pressReturn { Inserter.pressReturn(); Log.write("voice command: Return") }
                 hud.hide(); return
             }
             var text = out.text
+            // Garbage guard: unclear, or mostly someone else's voice -> show it, don't type it.
+            let verdict = GarbageGuard.judge(confidence: s.confidence, kept: Splice.wordCount(raw), dropped: s.voiceLockDropped.count)
+            if store.garbageGuard, verdict.hold, !out.verbatim {
+                Log.write("garbage guard: not typed (\(verdict.reason), confidence \(s.confidence.map { String(format: "%.2f", $0) } ?? "?"))")
+                voiceWork?.cancel(); voiceWork = nil
+                hold(text, "Not typed, \(verdict.reason)")
+                return
+            }
+            if !(await returnToOrigin()) {
+                hold(text, "The field you started in isn't available")
+                return
+            }
             if store.smartSpacing, !out.verbatim { text = SmartJoin.adapt(text, after: Inserter.textBeforeCaret()) }
             let method = Inserter.insert(text)
+            if method == .refused {
+                Log.write("insert: refused, password field")
+                hud.flash("Password field: nothing typed", seconds: 2)
+                return
+            }
+            held = nil
+            lastTyped = text
             let heard = s.unfiltered.isEmpty ? raw : s.unfiltered
             swap = out.verbatim ? nil : RawSwap(cleaned: text, heard: store.smartSpacing ? SmartJoin.adapt(heard, after: nil) : heard)
             if out.pressReturn {
@@ -232,7 +374,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastLatencyMs = ms
             Log.write("inserted via \(method.rawValue) [\(out.source), finalize \(Int((tRaw - t0) * 1000)) ms, grammar \(out.grammarMs) ms, reused \(out.speculatedWords) words from \(p.speculationRuns) live passes, total \(ms) ms\(out.pressReturn ? ", +Return" : "")]: \(Log.redact(text))")
             let removed = s.voiceLockDropped
-            store.add(.init(date: Date(), text: out.text, raw: raw, latencyMs: ms, app: p.config.appName, heard: removed.isEmpty ? nil : s.unfiltered))
+            // Nothing typed while macOS Secure Input is on goes to history; card and ID numbers are masked.
+            if !IsSecureEventInputEnabled() {
+                store.add(.init(date: Date(), text: Sensitive.maskForHistory(out.text), raw: Sensitive.maskForHistory(raw), latencyMs: ms, app: p.config.appName,
+                                heard: removed.isEmpty ? nil : Sensitive.maskForHistory(s.unfiltered)))
+            }
             // Learn the voice a little later: if you Raw Swap, something was off, so it doesn't count.
             voiceWork?.cancel(); voiceWork = nil
             if let map = s.voiceMap {
@@ -300,6 +446,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func cancelDictation() {
         tapTimer?.cancel()
+        secureTimer?.invalidate(); secureTimer = nil
+        stopIdleWatch()
         guard let s = session else { return }
         session = nil
         pipeline?.cancel(); pipeline = nil
@@ -419,6 +567,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Self-corrections (“at 2, actually 3”)", #selector(toggle(_:)), state: store.backtrack, obj: "backtrack"))
         menu.addItem(item("On-screen context (names & code on screen)", #selector(toggle(_:)), state: store.contextAware, obj: "contextAware"))
         menu.addItem(item("Learn from my corrections", #selector(toggle(_:)), state: store.autoLearn, obj: "autoLearn"))
+        let learnedWords = store.dictionary().learned
+        let lm = NSMenu()
+        if learnedWords.isEmpty {
+            let e = item("Nothing yet. Fix a word after dictating, or say “Garchar, spelled G A R C H A R”", nil); e.isEnabled = false; lm.addItem(e)
+        } else {
+            let h = item("Click a word to remove it; Speak won't learn it again", nil); h.isEnabled = false; lm.addItem(h)
+            for w in learnedWords.reversed().prefix(60) { lm.addItem(item(w, #selector(unlearnWord(_:)), obj: w)) }
+        }
+        let li = item("Words Speak learned (\(learnedWords.count))", nil); li.submenu = lm
+        menu.addItem(li)
+        menu.addItem(item("Type without using the clipboard", #selector(toggle(_:)), state: store.typeWithoutClipboard, obj: "typeWithoutClipboard"))
+        menu.addItem(item("Type into the app I started in, even if I switch", #selector(toggle(_:)), state: store.typeWhereStarted, obj: "typeWhereStarted"))
+        menu.addItem(item("Don't type unclear speech or other voices (show it instead)", #selector(toggle(_:)), state: store.garbageGuard, obj: "garbageGuard"))
         menu.addItem(item("App styles (casual in chat, code-aware in editors)", #selector(toggle(_:)), state: store.appStyles, obj: "appStyles"))
         menu.addItem(item("Whisper mode (boost quiet speech)", #selector(toggle(_:)), state: store.whisperMode, obj: "whisperMode"))
         menu.addItem(item("Live grammar while you talk (faster finish)", #selector(toggle(_:)), state: store.speculative, obj: "speculative"))
@@ -469,6 +630,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(v, forKey: key)
         if key == "liveText" { hud.model.showText = v }
         if key == "instantStart" { armInstantStart() }
+        if key == "typeWithoutClipboard" { Inserter.typingEnabled = v }
         if (key == "smartGrammar" || key == "aiPolish"), session == nil, wantsAIPunctuation != engine.aiPunctuation { reloadEngine() }
         if key == "aiPolish", v, Keychain.apiKey == nil { setAPIKey() }
     }
@@ -526,8 +688,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func pasteLastNow() {
-        guard let t = store.history.first(where: { !$0.raw.hasPrefix("[edit]") })?.text else { hud.flash("Nothing dictated yet"); return }
-        Inserter.insert(t)
+        let fromHistory = store.history.first(where: { !$0.raw.hasPrefix("[edit]") })?.text
+        guard let t = held ?? lastTyped ?? fromHistory else { hud.flash("Nothing dictated yet"); return }
+        if Inserter.insert(t) == .refused { hud.flash("Password field: nothing typed"); return }
+        held = nil
+        lastTyped = t
         swap = nil
     }
 
@@ -554,6 +719,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func clearHistory() { store.clearHistory() }
+    @objc private func unlearnWord(_ sender: NSMenuItem) {
+        guard let w = sender.representedObject as? String else { return }
+        store.unlearn(w)
+        hud.flash("Removed “\(w)”. Speak won't learn it again.")
+    }
     @objc private func forgetVoice() { store.forgetVoice(); hud.flash("Your voice profile was deleted") }
 
     @objc private func setAPIKey() {
@@ -617,7 +787,8 @@ func runHeadless(_ path: String, realtime: Bool, live: Bool) async {
     let dict = Store.shared.dictionary()
     let contextText = ProcessInfo.processInfo.environment["SPEAK_CONTEXT"] ?? ""
     let lockOn = ProcessInfo.processInfo.environment["SPEAK_VOICE_LOCK"] != nil
-    guard engine.isReady, let session = engine.makeSession(vocabulary: dict.biasing, context: { ContextHarvester.terms(from: contextText) }, voiceLock: lockOn, profile: lockOn ? studyProfile() : nil) else {
+    let projTerms = ProcessInfo.processInfo.environment["SPEAK_PROJECT"].map { CodeProject.scan(root: URL(fileURLWithPath: $0)) }.map { $0.recognizerTerms(limit: 40) + $0.fileStems(limit: 20) } ?? []
+    guard engine.isReady, let session = engine.makeSession(vocabulary: dict.biasing, context: { ContextHarvester.terms(from: contextText) + projTerms }, voiceLock: lockOn, profile: lockOn ? studyProfile() : nil) else {
         print("engine not ready: \(engine.state)"); exit(1)
     }
     var cfg = Pipeline.Config()
@@ -628,6 +799,12 @@ func runHeadless(_ path: String, realtime: Bool, live: Bool) async {
     cfg.engineNeedsPeriod = engine.aiPunctuation
     if let st = ProcessInfo.processInfo.environment["SPEAK_STYLE"], let w = WritingStyle(rawValue: st) { cfg.style = w }
     cfg.identifiers = ContextHarvester.terms(from: contextText, limit: 300)
+    if let root = ProcessInfo.processInfo.environment["SPEAK_PROJECT"] {
+        let proj = CodeProject.scan(root: URL(fileURLWithPath: root))
+        cfg.identifiers += proj.identifiers
+        cfg.files = proj.files
+        cfg.agent = ProcessInfo.processInfo.environment["SPEAK_AGENT"]
+    }
     let pipeline = Pipeline(cfg)
     session.onPartial = { text in if live { DispatchQueue.main.async { pipeline.live(text) } } }
     do {
@@ -656,6 +833,9 @@ func runHeadless(_ path: String, realtime: Bool, live: Bool) async {
         print("bias terms: \(session.biasTerms.prefix(12))")
         if lockOn { print("VOICE LOCK: \(session.voiceLockNote)\(session.voiceLockDropped.isEmpty ? "" : " | removed: " + session.voiceLockDropped.joined())") }
         print("RAW:    \(raw)")
+        print(String(format: "CONFIDENCE: %@ | guard: %@", session.confidence.map { String(format: "%.2f", $0) } ?? "none",
+                     GarbageGuard.judge(confidence: session.confidence, kept: Splice.wordCount(raw), dropped: session.voiceLockDropped.count).reason))
+        if !result.learned.isEmpty { print("LEARNED: \(result.learned)") }
         print("OUTPUT: \(result.text)\(result.pressReturn ? "  [+Return]" : "")")
         print(String(format: "prepare %d ms | after end of audio: finalize %d ms + pipeline %d ms = %d ms | live passes %d, reused %d of %d words",
                      Int((tPrep - t0) * 1000), Int((tRaw - tEnd) * 1000), Int((tDone - tRaw) * 1000), Int((tDone - tEnd) * 1000),
@@ -832,6 +1012,22 @@ if CommandLine.arguments.contains("--cmdv-keycode") {
     exit(0)
 }
 
+if CommandLine.arguments.contains("--project-check") {
+    // Which coding agents and projects Speak would see in each running terminal or editor.
+    for app in NSWorkspace.shared.runningApplications {
+        guard let id = app.bundleIdentifier, Projects.terminals.contains(id) || WritingStyle.defaultsByBundle[id] == .code else { continue }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let a = Projects.agent(under: app.processIdentifier, title: nil)
+        print("\(app.localizedName ?? id): agent=\(a?.name ?? "none") cwd=\(a?.cwd?.path ?? "-") (\(Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)) ms)")
+        if let cwd = a?.cwd, let root = CodeProject.root(containing: cwd) {
+            let t1 = CFAbsoluteTimeGetCurrent()
+            let p = CodeProject.scan(root: root)
+            print("  project \(root.path): \(p.files.count) files, \(p.identifiers.count) names, scan \(Int((CFAbsoluteTimeGetCurrent() - t1) * 1000)) ms; top: \(p.identifiers.prefix(8))")
+        }
+    }
+    print("title parse:", Projects.folderName(fromTitle: "Inserter.swift — Speak") ?? "nil", Projects.folderName(fromTitle: "● main.ts - my-app - Cursor") ?? "nil")
+    exit(0)
+}
 if let i = CommandLine.arguments.firstIndex(of: "--transcribe"), i + 1 < CommandLine.arguments.count {
     let path = CommandLine.arguments[i + 1]
     let rt = CommandLine.arguments.contains("--realtime")

@@ -49,6 +49,9 @@ final class Store {
 
     /// Speak 3: only your voice gets typed. Does nothing until it has learned your voice.
     var voiceLock: Bool { bool("voiceLock", default: true) }
+    var typeWithoutClipboard: Bool { bool("typeWithoutClipboard", default: true) }
+    var typeWhereStarted: Bool { bool("typeWhereStarted", default: true) }
+    var garbageGuard: Bool { bool("garbageGuard", default: true) }
 
     // MARK: stats (words dictated, speaking time)
     func recordStats(words: Int, seconds: Double) {
@@ -77,6 +80,8 @@ final class Store {
         var instructions: String = ""
         /// Words Speak learned from your corrections (edit or delete freely).
         var learned: [String] = []
+        /// Words Speak must never learn (removed from "learned" in the menu land here).
+        var neverLearn: [String] = []
 
         init(vocabulary: [String], replacements: [String: String], snippets: [String: String] = [:],
              styles: [String: WritingStyle] = [:], instructions: String = "", learned: [String] = []) {
@@ -91,6 +96,7 @@ final class Store {
             styles = (try? c.decodeIfPresent([String: WritingStyle].self, forKey: .styles)) ?? [:]
             instructions = try c.decodeIfPresent(String.self, forKey: .instructions) ?? ""
             learned = try c.decodeIfPresent([String].self, forKey: .learned) ?? []
+            neverLearn = try c.decodeIfPresent([String].self, forKey: .neverLearn) ?? []
         }
         var biasing: [String] { Array(NSOrderedSet(array: vocabulary + learned).array as! [String]) }
     }
@@ -104,13 +110,20 @@ final class Store {
     /// Adds words learned from a correction; returns the ones that were new.
     func learn(_ words: [String]) -> [String] {
         var dict = dictionary()
-        let known = Set((dict.vocabulary + dict.learned).map { $0.lowercased() })
+        let known = Set((dict.vocabulary + dict.learned + dict.neverLearn).map { $0.lowercased() })
         let new = words.filter { !known.contains($0.lowercased()) }
         guard !new.isEmpty else { return [] }
         dict.learned.append(contentsOf: new)
         if dict.learned.count > 300 { dict.learned.removeFirst(dict.learned.count - 300) }
         save(dict)
         return new
+    }
+    /// Takes a learned word back and makes sure it's never learned again.
+    func unlearn(_ word: String) {
+        var dict = dictionary()
+        dict.learned.removeAll { $0 == word }
+        if !dict.neverLearn.contains(where: { $0.lowercased() == word.lowercased() }) { dict.neverLearn.append(word) }
+        save(dict)
     }
     private var dictCache: (Date, Dictionary)?
 

@@ -137,9 +137,12 @@ public enum IdentifierMatcher {
 
     public static func apply(_ text: String, identifiers: [String]) -> String {
         var out = text
-        let candidates = identifiers.filter { ContextHarvester.isIdentifier($0) && $0.count >= 5 }
+        // Only identifiers whose every part was said: keeps thousands of project names cheap.
+        let said = text.lowercased().filter { $0.isLetter || $0.isNumber }   // "username" holds "user" and "name"
+        var seen = Set<String>()
+        let candidates = identifiers.filter { ContextHarvester.isIdentifier($0) && $0.count >= 5 && seen.insert($0).inserted }
             .map { ($0, parts($0)) }
-            .filter { $0.1.count >= 2 && $0.1.count <= 5 }
+            .filter { $0.1.count >= 2 && $0.1.count <= 5 && $0.1.allSatisfy { said.contains($0) } }
             .sorted { $0.1.count > $1.1.count }
         for (id, p) in candidates {
             let pattern = "(?i)(?<![\\p{L}\\p{N}_])" + p.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "[\\s_-]*") + "(?![\\p{L}\\p{N}_])"
@@ -189,10 +192,14 @@ public enum EditLearner {
             guard !gapA.isEmpty, !gapB.isEmpty else { return }
             // Inside the inserted text on both sides, or a single-word swap at an edge.
             guard (anchoredLeft && anchoredRight) || (gapB.count == 1 && gapA.count <= 2) else { return }
-            guard gapB.count == 1, gapA.count <= 3 else { return }
-            let to = gapB[0], from = gapA.joined(separator: " ")
+            guard (1...3).contains(gapB.count), gapA.count <= 4 else { return }
+            let to = gapB.joined(separator: " "), from = gapA.joined(separator: " ")
             guard to.count >= 2, to.count <= 40, to.contains(where: \.isLetter) else { return }
-            if gapA.count == 1, PauseRepair.common.contains(to.lowercased()) { return }
+            if gapB.count == 1, gapA.count == 1, PauseRepair.common.contains(to.lowercased()) { return }
+            // A phrase ("Jay Sun", "New York") is learned only if it holds a name or an uncommon word.
+            if gapB.count > 1, !gapB.contains(where: { w in
+                (w.first?.isUppercase == true && w != "I") || !PauseRepair.common.contains(w.lowercased())
+            }) { return }
             if from.lowercased() == to.lowercased() && to == to.lowercased() { return }
             out.append(Correction(from: from, to: to))
         }

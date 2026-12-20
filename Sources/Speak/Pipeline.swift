@@ -16,6 +16,8 @@ final class Pipeline {
         var snippets: [String: String] = [:]
         var style: WritingStyle = .standard
         var identifiers: [String] = []
+        var files: [String] = []      // the code project's files, relative paths
+        var agent: String?            // a coding agent (Claude Code, Codex…) is the target
         var names: [String] = []     // your vocabulary: no cleanup step may alter these
         var voiceCommands = true
         var backtrack = true
@@ -33,6 +35,7 @@ final class Pipeline {
         var grammarMs = 0
         var speculatedWords = 0
         var source = "local"
+        var learned: [String] = []    // spelled out ("Garchar, spelled G A R…"): teach these
     }
 
     var config: Config
@@ -86,7 +89,11 @@ final class Pipeline {
             text = s.text; pressReturn = s.pressReturn
         }
         if config.backtrack { text = Backtrack.apply(text) }
+        let spelled = SpellTeach.apply(text)
+        text = spelled.text
+        if !spelled.learned.isEmpty { config.names += spelled.learned }
         var out = Output(text: text, pressReturn: pressReturn)
+        out.learned = spelled.learned
         guard !text.isEmpty else { cancel(); return out }
 
         let t0 = Date()
@@ -110,7 +117,11 @@ final class Pipeline {
             text = FinalPunctuation.dropFinalPeriod(text)
         }
         text = config.style.apply(text)
-        if config.style == .code, !config.identifiers.isEmpty { text = IdentifierMatcher.apply(text, identifiers: config.identifiers) }
+        if config.style == .code {
+            if config.agent != nil { text = CodingAgent.plain(text) }
+            if !config.identifiers.isEmpty { text = IdentifierMatcher.apply(text, identifiers: config.identifiers) }
+            if !config.files.isEmpty { text = FileTagger.apply(text, files: config.files, tag: config.agent != nil) }
+        }
         out.text = text
         return out
     }

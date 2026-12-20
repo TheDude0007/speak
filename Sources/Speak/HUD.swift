@@ -28,6 +28,8 @@ final class HUD {
         p.isOpaque = false
         p.hasShadow = false
         p.ignoresMouseEvents = true
+        // Never in screenshots, screen recordings or screen sharing: it shows what you're saying.
+        p.sharingType = .none
         p.hidesOnDeactivate = false
         let host = NSHostingView(rootView: HUDView(model: model))
         host.frame = p.contentRect(forFrameRect: p.frame)
