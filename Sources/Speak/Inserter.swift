@@ -184,6 +184,32 @@ enum Inserter {
     }
     static var lastInsertion: Insertion?
 
+    /// Replaces the text Speak typed last with `new`, in place. Only when the same field
+    /// still has focus and still holds exactly that text where Speak put it; otherwise
+    /// nil and nothing is touched (you may have edited it or moved on).
+    static func replaceLastInsertion(with new: String) -> Method? {
+        guard isTrusted, let ins = lastInsertion, Date().timeIntervalSince(ins.at) < 600,
+              let focused = focusedElement(), CFEqual(focused, ins.element) else { return nil }
+        let el = ins.element
+        AXUIElementSetMessagingTimeout(el, 0.15)
+        let len = (ins.text as NSString).length
+        guard string(in: el, location: ins.location, length: len) == ins.text else { return nil }
+        var r = CFRange(location: ins.location, length: len)
+        guard let rv = AXValueCreate(.cfRange, &r),
+              AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, rv) == .success,
+              let sel = selectedRange(el), sel.location == ins.location, sel.length == len else { return nil }
+        let method: Method
+        if axEligible(), AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, new as CFString) == .success,
+           string(in: el, location: ins.location, length: (new as NSString).length) == new {
+            method = .accessibility
+        } else {
+            paste(new)   // replaces the selection
+            method = .paste
+        }
+        lastInsertion = Insertion(element: el, location: ins.location, text: new, at: Date())
+        return method
+    }
+
     /// What the field holds now where Speak typed last time (with a little context).
     static func currentTextAtLastInsertion() -> (inserted: String, now: String)? {
         guard let ins = lastInsertion, Date().timeIntervalSince(ins.at) < 600 else { return nil }

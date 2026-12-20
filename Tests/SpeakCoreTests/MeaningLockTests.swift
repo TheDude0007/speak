@@ -88,3 +88,18 @@ final class MeaningLockTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(t), 1)
     }
 }
+
+final class RawSwapTests: XCTestCase {
+    func testFlipsBothWays() {
+        var s = RawSwap(cleaned: " I can't make it on Friday.", heard: "i can't make it on friday uh")!
+        XCTAssertEqual(s.current, " I can't make it on Friday.")
+        XCTAssertEqual(s.flip(), " i can't make it on friday uh")
+        XCTAssertTrue(s.showingHeard)
+        XCTAssertEqual(s.flip(), " I can't make it on Friday.")
+    }
+
+    func testNothingToSwap() {
+        XCTAssertNil(RawSwap(cleaned: "Sounds good", heard: "Sounds good "))
+        XCTAssertNil(RawSwap(cleaned: "Sounds good", heard: "  "))
+    }
+}

@@ -60,6 +60,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let hk = GlobalHotKey(keyCode: 9, modifiers: UInt32(cmdKey | controlKey), handler: { [weak self] in self?.pasteLastNow() }) {
             hotkeys.append(hk)
         }
+        // ⌃⌘Z: Raw Swap, between the cleaned-up text and exactly what was heard.
+        if let hk = GlobalHotKey(keyCode: 6, modifiers: UInt32(cmdKey | controlKey), handler: { [weak self] in self?.rawSwap() }) {
+            hotkeys.append(hk)
+        }
     }
     private var hotkeys: [GlobalHotKey] = []
 
@@ -108,6 +112,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var keyDownAt: CFTimeInterval = 0
     private var micID = ""
     private var learnWork: [DispatchWorkItem] = []
+    private var swap: RawSwap?
+    private var voiceWork: DispatchWorkItem?
 
     private func beginDictation() {
         guard session == nil else { return }
@@ -217,6 +223,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var text = out.text
             if store.smartSpacing, !out.verbatim { text = SmartJoin.adapt(text, after: Inserter.textBeforeCaret()) }
             let method = Inserter.insert(text)
+            let heard = s.unfiltered.isEmpty ? raw : s.unfiltered
+            swap = out.verbatim ? nil : RawSwap(cleaned: text, heard: store.smartSpacing ? SmartJoin.adapt(heard, after: nil) : heard)
             if out.pressReturn {
                 DispatchQueue.main.asyncAfter(deadline: .now() + (method == .paste ? 0.12 : 0.03)) { Inserter.pressReturn() }
             }
@@ -225,11 +233,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Log.write("inserted via \(method.rawValue) [\(out.source), finalize \(Int((tRaw - t0) * 1000)) ms, grammar \(out.grammarMs) ms, reused \(out.speculatedWords) words from \(p.speculationRuns) live passes, total \(ms) ms\(out.pressReturn ? ", +Return" : "")]: \(Log.redact(text))")
             let removed = s.voiceLockDropped
             store.add(.init(date: Date(), text: out.text, raw: raw, latencyMs: ms, app: p.config.appName, heard: removed.isEmpty ? nil : s.unfiltered))
-            if let map = s.voiceMap { store.learnVoice(map, mic: mic) }
+            // Learn the voice a little later: if you Raw Swap, something was off, so it doesn't count.
+            voiceWork?.cancel(); voiceWork = nil
+            if let map = s.voiceMap {
+                let w = DispatchWorkItem { [weak self] in self?.store.learnVoice(map, mic: mic) }
+                voiceWork = w
+                DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w)
+            }
             store.recordStats(words: Splice.wordCount(out.text), seconds: spoke)
             if removed.isEmpty { hud.hide(after: 0.05) } else {
                 Log.write("voice lock: removed \(removed.count) words")
-                hud.flash("Voice Lock left out \(removed.count) word\(removed.count == 1 ? "" : "s") from another voice. They're in the Speak menu.", seconds: 2.5)
+                hud.flash("Voice Lock left out \(removed.count) word\(removed.count == 1 ? "" : "s") from another voice. ⌃⌘Z puts them back.", seconds: 2.5)
             }
             if store.autoLearn { scheduleLearning() }
         }
@@ -248,6 +262,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let method = Inserter.insert(result)
+        swap = nil
         let ms = Int((CACurrentMediaTime() - t0) * 1000)
         lastLatencyMs = ms
         Log.write("edit via \(method.rawValue) in \(ms) ms: \(Log.redact(instruction)) -> \(Log.redact(result))")
@@ -430,6 +445,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item("Copy last transcript with the words Voice Lock removed", #selector(copyHistory(_:)), obj: heard))
         }
         menu.addItem(item("Paste last transcript   ⌃⌘V", #selector(pasteLast), key: ""))
+        if let s = swap {
+            menu.addItem(item(s.showingHeard ? "Switch last dictation back to cleaned up   ⌃⌘Z" : "Switch last dictation to exactly what was heard   ⌃⌘Z", #selector(rawSwapFromMenu), key: ""))
+        }
         menu.addItem(.separator())
         menu.addItem(item("Setup & permissions…", #selector(showWelcome)))
         menu.addItem(item("Check for updates…", #selector(checkUpdates)))
@@ -510,6 +528,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func pasteLastNow() {
         guard let t = store.history.first(where: { !$0.raw.hasPrefix("[edit]") })?.text else { hud.flash("Nothing dictated yet"); return }
         Inserter.insert(t)
+        swap = nil
+    }
+
+    @objc private func rawSwapFromMenu() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.rawSwap() }
+    }
+
+    private func rawSwap() {
+        guard session == nil else { return }
+        guard var s = swap, Inserter.lastInsertion?.text == s.current else {
+            hud.flash(swap == nil ? "Nothing to swap: your last dictation was typed exactly as heard" : "Can't find your last dictation here anymore")
+            return
+        }
+        let new = s.flip()
+        guard let method = Inserter.replaceLastInsertion(with: new) else {
+            hud.flash("Can't find your last dictation here anymore. Click back into that field and try again.", seconds: 2.6)
+            return
+        }
+        swap = s
+        voiceWork?.cancel(); voiceWork = nil
+        learnWork.forEach { $0.cancel() }; learnWork = []
+        Log.write("raw swap via \(method.rawValue): now \(s.showingHeard ? "as heard" : "cleaned up")")
+        hud.flash(s.showingHeard ? "Exactly what was heard · ⌃⌘Z to switch back" : "Cleaned up again · ⌃⌘Z for exactly what was heard", seconds: 1.8)
     }
 
     @objc private func clearHistory() { store.clearHistory() }
@@ -714,6 +755,15 @@ if CommandLine.arguments.contains("--ax-selftest") {
     for _ in 0..<10 { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
     step("insert call: \(Int((tIns - t0) * 1000)) ms via \(m.rawValue)")
     step("insert located for learning: \(Inserter.lastInsertion != nil)")
+    if CommandLine.arguments.contains("--swap") {
+        func field() -> String { guard let el = Inserter.focusedElement() else { return "?" }; var v: CFTypeRef?; AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &v); return v as? String ?? "?" }
+        var sw = RawSwap(cleaned: "Ship the Gemini sound update to Priya on Friday.", heard: "ship the gemini sound update to priya on friday uh")!
+        let m1 = Inserter.replaceLastInsertion(with: sw.flip()); usleep(400_000)
+        step("swap to heard via \(m1?.rawValue ?? "refused"): \(field().debugDescription)")
+        let m2 = Inserter.replaceLastInsertion(with: sw.flip()); usleep(400_000)
+        step("swap back via \(m2?.rawValue ?? "refused"): \(field().debugDescription)")
+        exit(0)
+    }
     var snap = Inserter.snapshot(wantContext: true)
     step("context terms: \(ContextHarvester.terms(from: snap.context))  (app \(snap.appName ?? "?"))")
     // simulate the user fixing a word by hand
